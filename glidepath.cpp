@@ -59,6 +59,8 @@
 //  are cleared when made; used-up empty blocks are swapped in the background.
 //  Also: LoadD3D12Early = 0 (a mod that is d3d12.dll loads first), the probe
 //  swapchain waits for the game's rendering, MaxPoolMB = 0 = automatic.
+//  0.3.1: zero-filled GPU-written textures ([Fix] ZeroedGpuWrittenTextures)
+//  and zero-filled upload buffers (pool ZUPLOAD) go to fresh pages too.
 //
 //  Logging (glidepath.ini), ordered by detail as in Mouse Fix: 1 = what
 //  was hooked and any errors, then quiet. 2 = also a HITCH line per slow
@@ -105,7 +107,7 @@ static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), log
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.3.0";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.3.1";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -158,6 +160,7 @@ struct Config
     int  maxFps = 0;
     int  raiseDirectQueue = 0;
     int  subGpuTextures   = 0;
+    int  subZeroedUavTex  = 0;   // GLIDEPATH: [Fix] ZeroedGpuWrittenTextures - zero-filled GPU-written textures into the ZEROED pool
     int  subZeroed        = 0;   // GLIDEPATH: [Fix] SuballocateZeroed (read at launch) - zero-filled requests get their own pool
     int  raiseCopyQueue = 1;
     int  crashInfo = 1;
@@ -356,11 +359,17 @@ static const char* DEFAULT_INI =
 "RaiseCopyQueue = 1\n"
 "\n"
 "; (read at launch) Also take the requests for memory that must start out\n"
-"; zero-filled (RE Engine makes most of its new memory this way). They get\n"
+"; zero-filled (RE Engine makes most of its new memory this way), in graphics\n"
+"; memory and in CPU-visible upload buffers. They get\n"
 "; their own blocks, cleared once when made; each page is handed out only\n"
 "; once, and used-up blocks are swapped for fresh ones in the background.\n"
 "; 1 = on, 0 = off (default)\n"
 "SuballocateZeroed = 0\n"
+"\n"
+"; (read at launch) With SuballocateZeroed, also take zero-filled textures the\n"
+"; GPU writes itself. Safe there: their pages have never been used, so they\n"
+"; hold no earlier resource's leftovers. 1 = on, 0 = off (default)\n"
+"ZeroedGpuWrittenTextures = 0\n"
 "\n"
 "; (read at launch) The large blocks in graphics memory: their size (MB,\n"
 "; 16-256), how many are made when the game starts (0-16), and the most they\n"
@@ -510,6 +519,7 @@ static void ReadKeys(Config& c, const Config& fb, const char* ini, const char* f
     c.raiseDirectQueue = GetPrivateProfileIntA(adv, "RaiseDirectQueue", fb.raiseDirectQueue, ini) ? 1 : 0;
     c.subGpuTextures   = GetPrivateProfileIntA(adv, "SuballocateGpuWrittenTextures", fb.subGpuTextures, ini) ? 1 : 0;
     c.subZeroed        = GetPrivateProfileIntA(fix, "SuballocateZeroed", fb.subZeroed, ini) ? 1 : 0;
+    c.subZeroedUavTex  = GetPrivateProfileIntA(fix, "ZeroedGpuWrittenTextures", fb.subZeroedUavTex, ini) ? 1 : 0;
     c.raiseCopyQueue   = GetPrivateProfileIntA(fix, "RaiseCopyQueue", fb.raiseCopyQueue, ini) ? 1 : 0;
     c.crashInfo        = GetPrivateProfileIntA(adv, "CrashInfo", fb.crashInfo, ini);
     c.fakeVramMB       = GetPrivateProfileIntA(adv, "FakeVramMB", fb.fakeVramMB, ini);
@@ -1207,7 +1217,7 @@ struct SubBlock
 // does, for most of its resources). Its blocks are made zero-filled and only hand out pages never
 // used before (SubBlock::bump), so every resource gets zeroed memory as it asked; a block that is
 // used up and empty goes back to Windows (SubGiveBack) and a fresh one is made ahead of need.
-enum PoolId { POOL_DEFAULT, POOL_UPLOAD, POOL_READBACK, POOL_ZEROED, POOL_COUNT };
+enum PoolId { POOL_DEFAULT, POOL_UPLOAD, POOL_READBACK, POOL_ZEROED, POOL_ZUPLOAD, POOL_COUNT };
 static bool SubIsZeroed(const SubPool* p);   // below, once g_sub exists
 // A block's pages its pool can still hand out: free ones, or for ZEROED only never-used ones.
 static UINT SubBlockAvail(const SubBlock* b);
@@ -1247,7 +1257,7 @@ struct SubState
     bool           heldLogged = false;                // "not growing" said once per stretch near the budget
 };
 static SubState g_sub;
-static bool SubIsZeroed(const SubPool* p) { return p == &g_sub.pools[POOL_ZEROED]; }
+static bool SubIsZeroed(const SubPool* p) { return p == &g_sub.pools[POOL_ZEROED] || p == &g_sub.pools[POOL_ZUPLOAD]; }
 static UINT SubBlockAvail(const SubBlock* b) { return SubIsZeroed(b->pool) ? b->pages - b->bump : b->freePages; }
 
 // {7B3E6A51-2C4D-4F88-9A1E-5D2B8C0F4E17}: our tracker's private-data key
@@ -1295,6 +1305,9 @@ static void SubSetupPools()
         // GLIDEPATH: zero-filled blocks (no CREATE_NOT_ZEROED); half the DEFAULT cap; nothing unless [Fix] SuballocateZeroed
         { "ZEROED",   D3D12_HEAP_TYPE_DEFAULT,  D3D12_HEAP_FLAG_NONE,
           g_cfg.blockMB, g_cfg.subZeroed ? defaultMaxMB / 2 : 0, g_cfg.subZeroed ? 1 : 0 },
+        // GLIDEPATH: the same for zero-filled CPU-visible upload buffers (RE4 makes these mid-play)
+        { "ZUPLOAD",  D3D12_HEAP_TYPE_UPLOAD,   D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+          g_cfg.hostBlockMB, g_cfg.subZeroed ? g_cfg.maxHostPoolMB / 2 : 0, g_cfg.subZeroed ? 1 : 0 },
     };
     for (int i = 0; i < POOL_COUNT; ++i)
     {
@@ -1676,9 +1689,9 @@ static void SubGiveBack(SubPool& p)
     for (int i = 0; i < n; ++i) heaps[i]->Release();
     if (recycled == n)
     {
-        static volatile LONG total;
-        LONG t = InterlockedAdd(&total, n);
-        Log2("SUB: ZEROED recycled %d used-up block%s (%ld so far)", n, n == 1 ? "" : "s", t);
+        static volatile LONG total[POOL_COUNT];
+        LONG t = InterlockedAdd(&total[&p - g_sub.pools], n);
+        Log2("SUB: %s recycled %d used-up block%s (%ld so far)", p.name, n, n == 1 ? "" : "s", t);
         return;
     }
     InterlockedAdd(&g_sub.givenBack, n);
@@ -1787,8 +1800,21 @@ static SubPool* SubEligible(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3
     if (cv) SKIP(SK_CLEAR);
     if (hp->CreationNodeMask > 1 || hp->VisibleNodeMask > 1) SKIP(SK_NODE);
     // GLIDEPATH: a zero-filled request (no CREATE_NOT_ZEROED) goes to the ZEROED pool - fresh pages only
-    bool wantZero = hf == D3D12_HEAP_FLAG_NONE && hp->Type == D3D12_HEAP_TYPE_DEFAULT && g_cfg.subZeroed;
-    if (hf != D3D12_HEAP_FLAG_CREATE_NOT_ZEROED && !wantZero) SKIP(SK_HEAPFLAGS);
+    bool wantZero = hf == D3D12_HEAP_FLAG_NONE && (hp->Type == D3D12_HEAP_TYPE_DEFAULT || hp->Type == D3D12_HEAP_TYPE_UPLOAD) &&
+                    g_cfg.subZeroed;
+    if (hf != D3D12_HEAP_FLAG_CREATE_NOT_ZEROED && !wantZero)
+    {
+        // GLIDEPATH: name each new flag combination once, so the next fix can be aimed
+        static volatile LONG seen[8]; static volatile LONG nSeen;
+        bool known = false;
+        for (LONG i = 0; i < nSeen && i < 8; ++i) if (seen[i] == (LONG)hf) known = true;
+        if (!known && nSeen < 8)
+        {
+            LONG i = InterlockedIncrement(&nSeen) - 1;
+            if (i < 8) { seen[i] = (LONG)hf; Log2("SUB: heap flags 0x%X (heap type %d) left with the game - first seen", (unsigned)hf, (int)hp->Type); }
+        }
+        SKIP(SK_HEAPFLAGS);
+    }
     if (rd->SampleDesc.Count != 1 || rd->Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN) SKIP(SK_MSAA);
     if (d != g_sub.dev && !SubAdopt(d)) return NULL;   // pools live on one device at a time
     SubPool* p = NULL;
@@ -1797,7 +1823,7 @@ static SubPool* SubEligible(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3
     case D3D12_HEAP_TYPE_DEFAULT:
         if (rd->Flags & ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) SKIP(SK_RTDS);
         if ((rd->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && rd->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-            !g_cfg.subGpuTextures)
+            !g_cfg.subGpuTextures && !(wantZero && g_cfg.subZeroedUavTex))   // GLIDEPATH: fresh zero pages hold no leftovers
             SKIP(SK_UAVTEX);
         if (g_pt.v && !(g_pt.v->kinds & (rd->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 1 : 2))) return NULL;
         if (g_pt.v && g_pt.v->noUav && (rd->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return NULL;
@@ -1806,7 +1832,7 @@ static SubPool* SubEligible(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3
     case D3D12_HEAP_TYPE_UPLOAD:
     case D3D12_HEAP_TYPE_READBACK:
         if (rd->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || rd->Flags) SKIP(SK_HOSTKIND);
-        p = &g_sub.pools[hp->Type == D3D12_HEAP_TYPE_UPLOAD ? POOL_UPLOAD : POOL_READBACK];
+        p = &g_sub.pools[hp->Type == D3D12_HEAP_TYPE_UPLOAD ? (wantZero ? POOL_ZUPLOAD : POOL_UPLOAD) : POOL_READBACK];
         break;
     default:
         SKIP(SK_HEAPTYPE);   // CUSTOM, GPU_UPLOAD: left as the game made them
@@ -1861,6 +1887,10 @@ static bool SubTry(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_
     heap->Release();   // a placed resource holds its heap itself
     if (FAILED(hr) || !*pp)
     {
+        static volatile LONG told;   // GLIDEPATH: say once why placing failed
+        if (!InterlockedExchange(&told, 1))
+            Log("SUB: %s placed resource failed (0x%08X, dimension %d, flags 0x%X) - it and others like it are made the normal way",
+                pool->name, (unsigned)hr, (int)rd->Dimension, (unsigned)rd->Flags);
         SubFree(slot);
         InterlockedIncrement(&g_sub.fellBack);
         return false;
@@ -5289,6 +5319,7 @@ static DWORD WINAPI InitThread(LPVOID)
         g_cfg.dataReadMBs, g_cfg.raiseDirectQueue);
     Log("config: RaiseCopyQueue = %d | SuballocateGpuWrittenTextures = %d | SuballocateZeroed = %d", g_cfg.raiseCopyQueue,
         g_cfg.subGpuTextures, g_cfg.subZeroed);
+    Log("config: ZeroedGpuWrittenTextures = %d", g_cfg.subZeroedUavTex);
     Log("config: Probe = %d | CrashInfo = %d | [Engine] %d setting%s", g_cfg.probe, g_cfg.crashInfo, g_cfg.nEngine, g_cfg.nEngine == 1 ? "" : "s");
     if (g_cfg.fakeVramMB || g_cfg.debugLayer)
         Log("config: TESTING - FakeVramMB = %d | DebugLayer = %d", g_cfg.fakeVramMB, g_cfg.debugLayer);

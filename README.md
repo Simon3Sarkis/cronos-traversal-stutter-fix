@@ -22,8 +22,10 @@ Same area, loading a save and playing on:
 | Without the fix | 33 in 30 seconds | 1,495 ms |
 | With the fix, second session | **0** in two minutes | 17 ms |
 
-The hitches left happen while the save loads (behind the loading screen). Very small
-spikes of 10-17 ms, against a 6.5 ms average frame, can still happen.
+The hitches left happen while the save loads (behind the loading screen), plus a
+couple of ~20 ms frames as the area you spawn in sets up. After that, frames over
+12 ms (against a 6-7 ms average) are rare: one or two a minute in 0.3.1, mostly the
+game's own work.
 
 Tested on one PC so far. Reports from other hardware are welcome - attach `glidepath.log`.
 
@@ -55,6 +57,8 @@ example) at the same time - not tested.
   "cleared to zero", which reused memory can't promise. Those requests get blocks of
   their own, cleared once when made; each piece is handed out only once, and blocks
   that are used up and empty are swapped for fresh ones on a background thread.
+  Since 0.3.1 this also covers zero-filled textures the GPU writes itself (fresh
+  pages hold no earlier resource's leftovers) and zero-filled upload buffers.
 - **Shader preloading**: every shader pipeline the game builds is recorded in
   `glidepath_pipelines.bin` (beside the DLL, around 90 MB). At the next launch, once
   the game has made its own first pipelines, the recorded ones are built on 4
@@ -72,7 +76,8 @@ Nothing in the game's files or code is modified. The fix hooks only Direct3D 12.
 Everything is in `glidepath.ini`. **F9** switches the memory fix on and off while
 playing (rising chime = on), **F8** marks a stutter in the log.
 `[Shaders] Preload = 0` turns the shader preloading off (recording carries on);
-`[Fix] SuballocateZeroed = 0` turns the zero-filled memory pool off.
+`[Fix] SuballocateZeroed = 0` turns the zero-filled memory pools off,
+`[Fix] ZeroedGpuWrittenTextures = 0` only the GPU-written textures part.
 
 ## Building
 
