@@ -61,6 +61,8 @@
 //  swapchain waits for the game's rendering, MaxPoolMB = 0 = automatic.
 //  0.3.1: zero-filled GPU-written textures ([Fix] ZeroedGpuWrittenTextures)
 //  and zero-filled upload buffers (pool ZUPLOAD) go to fresh pages too.
+//  0.3.2 (Lies of P, Unreal Engine 4): [UE] ConfigFolder may be relative to
+//  the exe's folder (starts with .), for games that keep Saved beside the game.
 //
 //  Logging (glidepath.ini), ordered by detail as in Mouse Fix: 1 = what
 //  was hooked and any errors, then quiet. 2 = also a HITCH line per slow
@@ -107,7 +109,7 @@ static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), log
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.3.1";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.3.2";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else

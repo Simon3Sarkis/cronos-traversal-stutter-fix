@@ -1,70 +1,67 @@
-# RESIDENT EVIL 4 (Remake) - Traversal Stutter Fix
+# Lies of P - Shader & Traversal Stutter Fix
 
 **Based on [Ishimura Patch](https://github.com/lukeman3000/ishimura-patch) by lukeman3000.**
 This is a separate fork (its engine is called Glidepath), not Ishimura Patch and not an
 official version of it. See [LICENSE](LICENSE) - Ishimura Patch's license, included
 unchanged as it requires.
 
-Unofficial fan-made fix. Not affiliated with or endorsed by Capcom.
+Unofficial fan-made fix. Not affiliated with or endorsed by NEOWIZ, Round8 Studio or
+Epic Games.
 
-Reduces the stutter in RESIDENT EVIL 4 (2023 remake, PC, DirectX 12, RE Engine): the
-hitches when the game streams in a new area and asks Windows and the driver for
-hundreds of new GPU memory blocks in one frame, and, from the second session on, the
-shader compiles when new things appear on screen. Tested alongside the RE4RS
-upscaling / frame generation mod (`d3d12.dll`).
+Reduces the stutter in Lies of P (PC, DirectX 12, Unreal Engine 4): the shader compile
+hitches while playing (from the second session on), and the hitches when the game
+creates hundreds of new GPU resources in one frame as it streams in an area.
 
-## Results (RTX 4090, Ryzen 9 9950X3D, with RE4RS)
+## Results (RTX 4090, Ryzen 9 9950X3D)
 
-Same area, loading a save and playing on:
+Same area, after loading a save:
 
-| | Hitches (frames over 20 ms) while playing | Worst frame while playing |
+| | Shader compiles while playing | Hitches they caused |
 |---|---|---|
-| Without the fix | 33 in 30 seconds | 1,495 ms |
-| With the fix, second session | **0** in two minutes | 17 ms |
+| First session (recording) | 113 pipelines compiled by the driver, 2.4 s in total | 45-512 ms each |
+| From the second session | the same 113 handed back at once, 1 ms in total | **none** |
 
-The hitches left happen while the save loads (behind the loading screen), plus a
-couple of ~20 ms frames as the area you spawn in sets up. After that, frames over
-12 ms (against a 6-7 ms average) are rare: one or two a minute in 0.3.1, mostly the
-game's own work.
+What's left are a few frames while a new area loads (the game making ~1,000 GPU
+resources at once), 70-160 ms each.
 
 Tested on one PC so far. Reports from other hardware are welcome - attach `glidepath.log`.
 
 ## Install
 
 1. Download the latest release.
-2. Copy `winmm.dll` and `glidepath.ini` into the game folder (the one with `re4.exe`).
+2. Copy `winmm.dll` and `glidepath.ini` into `Lies of P\LiesofP\Binaries\Win64\`
+   (the folder with `LOP-Win64-Shipping.exe`).
 3. Play twice: the first session records the game's shaders, the second is the smooth
    one. `glidepath.log` in the same folder shows what was applied.
 
+Getting past the first loading screens takes about a minute of heavy CPU use: the
+game builds around 20,000 shader pipelines there. That happens behind the loading
+screens, not while playing.
+
 **Uninstall:** delete `winmm.dll`, `glidepath.ini` and `glidepath_pipelines.bin` from
-the game folder.
+that folder, and `LiesofP\Saved\Config\WindowsNoEditor\Engine.ini` (the fix creates
+it; the game doesn't ship one).
 
-**With RE4RS** (it installs as `d3d12.dll`): nothing extra to do. The included
-`glidepath.ini` lets RE4RS load Direct3D first (`[Advanced] LoadD3D12Early = 0`) - keep
-it that way: with `1` the game doesn't start next to RE4RS.
-
-Don't use another stutter tool that also hooks Direct3D 12 pipelines (SCSKiller, for
-example) at the same time - not tested.
+Remove other stutter fixes first: SCSKiller installs a `d3d12.dll` in the same folder
+and also holds pipelines - two tools doing that at once isn't tested.
 
 ## How it works
 
+- **Shader preloading**: every shader pipeline the game builds is recorded in
+  `glidepath_pipelines.bin` (beside the DLL, around 190 MB). At the next launch the
+  recorded ones are built on 4 background threads, and when the game asks for one
+  that already exists it gets it back at once. The file holds the game's own compiled
+  shaders, so it is made on your PC by playing and never shared. Holding the
+  pipelines costs about 1-1.5 GB of RAM.
 - **GPU memory suballocation** (from Ishimura Patch): the game's small GPU memory
   requests are carved out of a few large blocks made ahead of time, instead of each
   one being a slow round trip to Windows and the driver. The blocks may take up to
-  40% of the graphics memory Windows gives the game (`MaxPoolMB = 0`, automatic), and
-  none is added once the card is at 90% of its budget.
-- **Zero-filled memory** (new in 0.3.0): RE Engine asks for most of its memory
-  "cleared to zero", which reused memory can't promise. Those requests get blocks of
-  their own, cleared once when made; each piece is handed out only once, and blocks
-  that are used up and empty are swapped for fresh ones on a background thread.
-  Since 0.3.1 this also covers zero-filled textures the GPU writes itself (fresh
-  pages hold no earlier resource's leftovers) and zero-filled upload buffers.
-- **Shader preloading**: every shader pipeline the game builds is recorded in
-  `glidepath_pipelines.bin` (beside the DLL, around 90 MB). At the next launch, once
-  the game has made its own first pipelines, the recorded ones are built on 4
-  background threads, and when the game asks for one that already exists it gets it
-  back at once. The file holds the game's own compiled shaders, so it is made on your
-  PC by playing and never shared. Holding the pipelines costs about 1-1.5 GB of RAM.
+  40% of the graphics memory Windows gives the game, and none is added once the card
+  is at 90% of its budget.
+- **Engine settings at every launch**: the fix writes a few settings into the game's
+  `Engine.ini` (in `LiesofP\Saved\Config\WindowsNoEditor`, beside the game) before the
+  engine reads it: NVIDIA Aftermath crash tracking off, smoother level and texture
+  streaming. Only settings this game has are written.
 - The game's copy queue runs at high priority, so new areas' uploads finish sooner.
 - Logs every hitch to `glidepath.log`, with what caused it, and saves a report if the
   GPU crashes.
@@ -75,9 +72,7 @@ Nothing in the game's files or code is modified. The fix hooks only Direct3D 12.
 
 Everything is in `glidepath.ini`. **F9** switches the memory fix on and off while
 playing (rising chime = on), **F8** marks a stutter in the log.
-`[Shaders] Preload = 0` turns the shader preloading off (recording carries on);
-`[Fix] SuballocateZeroed = 0` turns the zero-filled memory pools off,
-`[Fix] ZeroedGpuWrittenTextures = 0` only the GPU-written textures part.
+`[Shaders] Preload = 0` turns the shader preloading off (recording carries on).
 
 ## Building
 
@@ -90,21 +85,22 @@ Marked `GLIDEPATH` in the source.
 
 - Loads as `winmm.dll` or `version.dll` (`proxy.cpp`; export list generated by
   `tools/gen_proxy.py` from Windows' own DLLs) and passes their functions through.
-- A zero-filled memory pool (`[Fix] SuballocateZeroed`), an automatic pool cap, and
-  hooking Windows' own `d3d12.dll` only once the game or a mod loads it
-  (`[Advanced] LoadD3D12Early = 0`).
+- `ue5.cpp`: writes the game's `Engine.ini` at launch from `[UE.SystemSettings]`, as
+  one block that is replaced whole each time; `[UE] ConfigFolder` may be relative to
+  the game's folder (`..\..` here).
 - `pso.cpp`: records the game's pipelines, preloads them at the next launch and hands
   back pipelines that already exist.
-- Unreal Engine parts (`ue5.cpp`, `uecon.cpp`, `sampler.cpp`, `[UE]`) come from the
-  Unreal Engine versions of this fix and are switched off in the RE4 profile.
+- Extra memory pools for zero-filled requests and an automatic pool cap (from the
+  RESIDENT EVIL 4 version of this fix).
+- `sampler.cpp`, `uecon.cpp`: a hitch recorder and an experimental console-variable
+  setter, off in this profile.
 - Dead Space / Frostbite-only parts left out: engine settings in memory
   (`frostbite.h`), the texture pool cap, the data read throttle, the development
   probe. Reflex is left to the game.
-- This game's profile: `profiles/RE4.ini`.
+- This game's profile: `profiles/LiesOfP.ini`.
 
 ## Credits
 
 - Ishimura Patch by lukeman3000 - the D3D12 suballocation, logging and crash report
   this is built on: https://github.com/lukeman3000/ishimura-patch
 - MinHook by Tsuda Kageyu (`third_party/minhook`, its own license).
-- RE4RS by huutaiii - tested alongside it; not included, no code used.
