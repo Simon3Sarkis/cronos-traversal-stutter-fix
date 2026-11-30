@@ -99,7 +99,7 @@ static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), log
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.1.0";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.2.0";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -115,7 +115,7 @@ extern const int VT_GetResourceAllocationInfo, VT_CreateCommittedResource, VT_Cr
     VT_CreatePlacedResource2, VT_CreateReservedResource2, VT_Present, VT_Present1,
     VT_CreateCommandQueue, VT_CreateCommandQueue1, VT_Q_ExecuteCommandLists, VT_Q_Signal, VT_Q_Wait,
     VT_CreateGraphicsPipelineState, VT_CreateComputePipelineState, VT_CreateCommandAllocator,
-    VT_CreatePipelineLibrary, VT_CreatePipelineState;
+    VT_CreatePipelineLibrary, VT_CreatePipelineState, VT_CreateRootSignature;
 }
 
 // ----------------------------------------------------------------------------
@@ -303,6 +303,32 @@ static const char* DEFAULT_INI =
 "r.RayTracing.NonBlockingPipelineCreation=1\n"
 "r.RayTracing.PSOCacheSize=500\n"
 "r.RayTracing.Geometry.MaxBuiltPrimitivesPerFrame=50000\n"
+"\n"
+"[Shaders]\n"
+"\n"
+"; (read at launch) Shader pipelines. The game compiles a burst of them at\n"
+"; every scene change (race start, new track section, cutscene) - the stutter\n"
+"; left once traversal is fixed. Glidepath records each one the game makes in\n"
+"; glidepath_pipelines.bin (beside this file; it holds the game's own shaders,\n"
+"; so it stays on your PC), builds them all while the game starts next time,\n"
+"; and hands them straight back when the game asks. The first session records;\n"
+"; from the second on, scene changes are smooth.\n"
+"; 1 = on (default), 0 = off\n"
+"Record = 1\n"
+"Preload = 1\n"
+"\n"
+"; (read at launch) Keep every pipeline built and give it back when the game\n"
+"; asks for the same one again, instead of a new compile. Needed for Preload.\n"
+"; 1 = on (default), 0 = off\n"
+"Hold = 1\n"
+"\n"
+"; (read at launch) Threads that build the recorded pipelines at startup, at\n"
+"; low priority. 0 = 4 (default). It starts once the game has made its own\n"
+"; first pipelines, and stops by itself if the driver refuses any.\n"
+"PreloadThreads = 0\n"
+"\n"
+"; (read at launch) The most pipelines kept (each takes a little memory).\n"
+"MaxHeld = 60000\n"
 "\n"
 "[Fix]\n"
 "\n"
@@ -955,8 +981,16 @@ typedef HRESULT (STDMETHODCALLTYPE* PFN_CCPS)(ID3D12Device*, const D3D12_COMPUTE
 typedef HRESULT (STDMETHODCALLTYPE* PFN_CPS)(ID3D12Device*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
 typedef HRESULT (STDMETHODCALLTYPE* PFN_CPL)(ID3D12Device*, const void*, SIZE_T, REFIID, void**);
 typedef HRESULT (STDMETHODCALLTYPE* PFN_CCA)(ID3D12Device*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+typedef HRESULT (STDMETHODCALLTYPE* PFN_CRS)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**);
 static PFN_CGPS o_CGPS; static PFN_CCPS o_CCPS; static PFN_CPS o_CPS;
-static PFN_CPL  o_CPL;  static PFN_CCA  o_CCA;
+static PFN_CPL  o_CPL;  static PFN_CCA  o_CCA;  static PFN_CRS o_CRS;
+
+// GLIDEPATH: the pipeline recorder and preloader (pso.cpp)
+void    PsoSetLog(void (*fn)(const char*, ...));
+void    PsoInit(const char* ini, const char* dir);
+void    PsoDeviceReady(ID3D12Device* dev, PFN_CPS oCPS, PFN_CRS oCRS);
+HRESULT PsoCreateStream(ID3D12Device* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** pp, PFN_CPS orig);
+HRESULT PsoCreateRootSignature(ID3D12Device* d, UINT node, const void* blob, SIZE_T len, REFIID riid, void** pp, PFN_CRS orig);
 
 struct PsoAcc
 {
@@ -993,9 +1027,13 @@ static HRESULT STDMETHODCALLTYPE h_CCPS(ID3D12Device* d, const D3D12_COMPUTE_PIP
 static HRESULT STDMETHODCALLTYPE h_CPS(ID3D12Device* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** pp)
 {
     LONGLONG t0 = Now();
-    HRESULT hr = o_CPS(d, desc, riid, pp);
+    HRESULT hr = PsoCreateStream(d, desc, riid, pp, o_CPS);   // GLIDEPATH: recorded, or served from the preload
     PsoDone(t0);
     return hr;
+}
+static HRESULT STDMETHODCALLTYPE h_CRS(ID3D12Device* d, UINT node, const void* blob, SIZE_T len, REFIID riid, void** pp)
+{
+    return PsoCreateRootSignature(d, node, blob, len, riid, pp, o_CRS);   // GLIDEPATH
 }
 static HRESULT STDMETHODCALLTYPE h_CPL(ID3D12Device* d, const void* blob, SIZE_T size, REFIID riid, void** pp)
 {
@@ -4282,6 +4320,7 @@ static void PatchDevice(ID3D12Device* dev, const char* how)
         { VT_CreatePipelineLibrary,    (void*)h_CPL,  (void**)&o_CPL,  3,  "CreatePipelineLibrary" },
         { VT_CreatePipelineState,      (void*)h_CPS,  (void**)&o_CPS,  3,  "CreatePipelineState" },
         { VT_CreateCommandAllocator,   (void*)h_CCA,  (void**)&o_CCA,  0,  "CreateCommandAllocator" },
+        { VT_CreateRootSignature,      (void*)h_CRS,  (void**)&o_CRS,  0,  "CreateRootSignature" },
     };
     char okList[1024] = {}, skipList[512] = {};
     for (auto& s : slots)
@@ -4297,6 +4336,9 @@ static void PatchDevice(ID3D12Device* dev, const char* how)
     }
     Log("setup: hooked %s", okList);
     if (skipList[0]) Log("setup: not hooked (interface not offered) %s", skipList);
+    // GLIDEPATH: the pipeline preload starts as soon as the device is there
+    if (o_CPS && o_CRS) PsoDeviceReady(dev, o_CPS, o_CRS);
+    else Log("SHADERS: CreatePipelineState or CreateRootSignature not hooked - no recording or preload");
 
     dev->AddRef();
     HANDLE t = CreateThread(NULL, 0, PresentHookThread, dev, 0, NULL);
@@ -5055,6 +5097,14 @@ static DWORD WINAPI InitThread(LPVOID)
     }
     // GLIDEPATH: loaded as version.dll (proxy.cpp); the Engine.ini step ran in DllMain
     Log("%s", g_ueSummary[0] ? g_ueSummary : "UE: (nothing done)");
+    {   // GLIDEPATH: the pipeline recorder reads its file now, before the game's device exists
+        char dir[MAX_PATH];
+        strncpy_s(dir, sizeof(dir), g_files.iniPath, _TRUNCATE);
+        char* slash = strrchr(dir, '\\');
+        if (slash) slash[1] = 0;
+        PsoSetLog(Log);
+        PsoInit(g_files.iniPath, dir);
+    }
     if (g_pt.v)
         Log("POOL TEST: test %d of %d - %s (try %d) | results to %s", g_pt.n, g_pt.count, g_pt.v->name, g_pt.tries, g_pt.out);
     {   // OptiScaler's frame generation needs NVIDIA Reflex, which Reflex = 0 keeps out (trexy, I15; Q37)

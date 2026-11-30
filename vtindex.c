@@ -43,3 +43,5 @@ const int VT_CreateComputePipelineState  = DEV(CreateComputePipelineState);
 const int VT_CreateCommandAllocator      = DEV(CreateCommandAllocator);
 const int VT_CreatePipelineLibrary       = DEV(CreatePipelineLibrary);
 const int VT_CreatePipelineState         = DEV(CreatePipelineState);
+// GLIDEPATH: root signatures, for the pipeline recorder (pso.cpp)
+const int VT_CreateRootSignature         = DEV(CreateRootSignature);
