@@ -1,5 +1,18 @@
 // ============================================================================
-//  Ishimura Patch  (ishimurapatch.asi)  -  Dead Space (2023)
+//  Glidepath (version.dll) - traversal stutter fix for Unreal Engine 5 games
+//
+//  Based on Ishimura Patch by lukeman3000 (Dead Space 2023):
+//  https://github.com/lukeman3000/ishimura-patch - see LICENSE (unchanged).
+//  Glidepath is a separate fork and is not Ishimura Patch.
+//
+//  Glidepath's changes (marked GLIDEPATH in this file): loads as version.dll
+//  (proxy.cpp) for any UE game, writes the game's Engine.ini at each launch
+//  (ue5.cpp), leaves out the Dead Space / Frostbite-only parts (engine
+//  settings in memory, texture pool cap, data read throttle, Reflex block).
+//
+//  The rest of this header is upstream's design notes, kept as written:
+// ============================================================================
+//  Ishimura Patch  -  Dead Space (2023)
 // ----------------------------------------------------------------------------
 //  It times the game's D3D12 GPU memory requests and the residency waits
 //  inside them, and logs the frames they slow down. 0.2.0 adds the first fix,
@@ -41,7 +54,7 @@
 //  UPLOAD and READBACK buffers get their own pools, and blocks are made
 //  ahead of need on a background thread instead of mid-burst.
 //
-//  Logging (ishimurapatch.ini), ordered by detail as in Mouse Fix: 1 = what
+//  Logging (glidepath.ini), ordered by detail as in Mouse Fix: 1 = what
 //  was hooked and any errors, then quiet. 2 = also a HITCH line per slow
 //  frame, a STATS line every 30 s, the queues, pool growth, the player's keys
 //  and live ini changes (Log2). 3 = also every request and every frame,
@@ -67,7 +80,16 @@
 #include "third_party/minhook/include/MinHook.h"
 
 #pragma comment(lib, "user32.lib")
-#pragma comment(lib, "version.lib")
+// GLIDEPATH: this DLL *is* version.dll, so version.lib would make it import
+// itself; the three calls go to Windows' version.dll through proxy.cpp.
+extern "C" DWORD GP_GetFileVersionInfoSizeA(LPCSTR, LPDWORD);
+extern "C" BOOL  GP_GetFileVersionInfoA(LPCSTR, DWORD, DWORD, LPVOID);
+extern "C" BOOL  GP_VerQueryValueA(LPCVOID, LPCSTR, LPVOID*, PUINT);
+#define GetFileVersionInfoSizeA GP_GetFileVersionInfoSizeA
+#define GetFileVersionInfoA     GP_GetFileVersionInfoA
+#define VerQueryValueA          GP_VerQueryValueA
+void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN);   // ue5.cpp
+static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), logged by InitThread
 #pragma comment(lib, "advapi32.lib")   // RegGetValue, for the SYSTEM line
 #pragma comment(lib, "winmm.lib")   // PlaySound, for the toggle chime
 #pragma comment(lib, "shell32.lib")   // SHGetFolderPath, for the pool test's desktop folder
@@ -75,7 +97,7 @@
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.3.12";
+static const char* MOD_VERSION = "0.1.0";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -103,7 +125,7 @@ struct Files
     char    iniPath[MAX_PATH] = {};
     char    logPath[MAX_PATH] = {};
     char    marksPath[MAX_PATH] = {};
-    char    memPath[MAX_PATH] = {};   // ishimurapatch_memory.txt: the texture pool's remembered low
+    char    memPath[MAX_PATH] = {};   // glidepath_memory.txt: the texture pool's remembered low
     SYSTEMTIME started = {};   // when the mod loaded, for the marks file's session header
     bool    iniCreated = false;
 };
@@ -123,7 +145,7 @@ struct Config
     int  hostBlockMB = 32;
     int  maxHostPoolMB = 512;
     int  probe = 0;
-    int  reflex = 0;
+    int  reflex = 1;   // GLIDEPATH: 1 = leave NVIDIA Reflex to the game (DLSS frame generation needs it)
     int  dataReadMBs = 0;
     int  maxFps = 0;
     int  raiseDirectQueue = 0;
@@ -134,11 +156,11 @@ struct Config
     int  debugLayer = 0;   // [Advanced] DebugLayer: testing - D3D12's debug layer on, its messages in the log
     struct { char cls[96], fld[96], val[64]; bool cap; } engine[16];   // [Engine] Class.Field = value (cap: only ever lowered)
     int  nEngine = 0;
-    int  autoPool = 1;     // the texture pool cap (AutoPoolWanted); a test run's Engine = 0 switches it off
+    int  autoPool = 0;     // GLIDEPATH: 0 - the texture pool cap is Frostbite's (AutoPoolWanted)
 };
 static Config g_cfg;
 
-// The test mode (see PoolTestStart): ishimurapatch_test.txt lists the runs,
+// The test mode (see PoolTestStart): glidepath_test.txt lists the runs,
 // one per launch; this launch's run, and its settings that aren't ini keys.
 struct TestRun
 {
@@ -204,178 +226,151 @@ static const char* DEFAULT_INI =
 "CaptureKey = F8\n"
 "Logging = 2\n";
 #else
+// GLIDEPATH: the Unreal Engine default ini ([UE] / [UE.SystemSettings] are read by ue5.cpp)
 static const char* DEFAULT_INI =
 "; ============================================================================\n"
-";  Dead Space (2023) Ishimura Patch - configuration\n"
-";\n"
-";  Fixes the traversal stutter at streaming boundaries (walking off a lift,\n"
-";  through doors, down hallways). Nothing on disk is changed.\n"
+";  Glidepath - configuration (traversal stutter fix for Unreal Engine 5 games)\n"
+";  Based on Ishimura Patch by lukeman3000:\n"
+";  https://github.com/lukeman3000/ishimura-patch\n"
 ";\n"
 ";  Every setting here is optional. If you run into problems, delete this\n"
 ";  file and it will be recreated with defaults on the next launch.\n"
-";\n"
-";  Edit with any text editor. Changes take effect within about a second\n"
-";  of saving - even while the game is running - except the settings marked\n"
-";  (read at launch). Check ishimurapatch.log (same folder) to confirm what\n"
-";  was applied.\n"
+";  Changes take effect within about a second of saving, even while the game\n"
+";  runs, except the settings marked (read at launch). glidepath.log (same\n"
+";  folder) shows what was applied.\n"
 "; ============================================================================\n"
 "\n"
-"; ============================================================================\n"
-";  FIXES\n"
-"; ============================================================================\n"
+"[UE]\n"
+"\n"
+"; (read at launch) Write the settings in [UE.SystemSettings] below into the\n"
+"; game's own Engine.ini at every launch, before the engine reads it. Only\n"
+"; those keys are changed; the rest of the game's file is kept.\n"
+"; 1 = on (default), 0 = off\n"
+"Enabled = 1\n"
+"\n"
+"; (read at launch) The game's folder under %LOCALAPPDATA% - the one holding\n"
+"; Saved\\Config\\Windows. Not always the exe's name: STAR WARS Galactic Racer\n"
+"; uses StarWarsGalacticRacer. Empty = Engine.ini is not written.\n"
+"ConfigFolder =\n"
+"\n"
+"[UE.SystemSettings]\n"
+"; Unreal console variables, one per line. A variable the game doesn't have\n"
+"; is ignored by the engine. Put ; in front of a line to leave it out.\n"
+";\n"
+"; NVIDIA Aftermath (GPU crash dumps): many games ship with it on, with\n"
+"; resource tracking that slows every GPU memory request and shader debug\n"
+"; info that changes the driver's shader cache keys.\n"
+"r.GPUCrashDebugging=0\n"
+"r.GPUCrashDebugging.Aftermath=0\n"
+"r.GPUCrashDebugging.Aftermath.ResourceTracking=0\n"
+"r.GPUCrashDebugging.Aftermath.DumpShaderDebugInfo=0\n"
+"r.GPUCrashDebugging.Aftermath.ShaderRegistration=0\n"
+"r.GPUCrashDebugging.Aftermath.Markers=0\n"
+"; Streaming: spread loading new areas over more frames, don't stop the\n"
+"; game when streaming falls behind (brief pop-in instead of a hitch).\n"
+"wp.Runtime.BlockOnSlowStreaming=0\n"
+"s.AsyncLoadingTimeLimit=3\n"
+"s.PriorityAsyncLoadingExtraTime=5\n"
+"s.LevelStreamingActorsUpdateTimeLimit=1\n"
+"s.PriorityLevelStreamingActorsUpdateExtraTime=0\n"
+"s.LevelStreamingComponentsRegistrationGranularity=1\n"
+"s.LevelStreamingComponentsUnregistrationGranularity=2\n"
+"s.LevelStreamingRouteActorInitializationGranularity=1\n"
+"s.UnregisterComponentsTimeLimit=0.5\n"
+"s.LevelStreamingAddPrimitiveGranularity=10\n"
+"s.ContinuouslyIncrementalGCWhileLevelsPendingPurge=0\n"
+"s.ForceGCAfterLevelStreamedOut=0\n"
+"; GPU memory the engine reuses instead of re-creating\n"
+"r.RenderTargetPoolMin=1024\n"
+"RHI.TransientAllocator.TextureCacheSize=256\n"
+"RHI.TransientAllocator.BufferCacheSize=256\n"
+"RHI.TransientAllocator.GarbageCollectLatency=300\n"
+"r.GPUScene.UseGrowOnlyAllocationPolicy=1\n"
+"; Spread per-frame streaming work\n"
+"r.Streaming.AmortizeCPUToGPUCopy=1\n"
+"r.Streaming.MaxNumTexturesToStreamPerFrame=8\n"
+"r.Streaming.LimitPoolSizeToVRAM=1\n"
+"r.Nanite.Streaming.MaxPageInstallsPerFrame=64\n"
+"r.Nanite.Streaming.NumInitialRootPages=4096\n"
+"r.LumenScene.SurfaceCache.CardCapturesPerFrame=150\n"
+"; Shaders: draw an object only once its pipeline is ready; ray tracing\n"
+"; pipelines compile in the background instead of stalling the frame.\n"
+"r.PSOPrecaching=1\n"
+"r.PSOPrecache.ProxyCreationWhenPSOReady=1\n"
+"r.ShaderPipelineCache.Enabled=1\n"
+"r.RayTracing.NonBlockingPipelineCreation=1\n"
+"r.RayTracing.PSOCacheSize=500\n"
+"r.RayTracing.Geometry.MaxBuiltPrimitivesPerFrame=50000\n"
 "\n"
 "[Fix]\n"
 "\n"
-"; Most of the stutter comes from the game asking Windows for hundreds of\n"
+"; Most traversal stutter comes from the game asking Windows for hundreds of\n"
 "; small GPU memory blocks in one frame, each one a slow round trip. With\n"
 "; this on, those small textures and buffers are carved out of a few large\n"
-"; blocks made in advance instead. (Lift test: worst frame ~106 -> ~18 ms.)\n"
-"; Switching it applies to textures made from then on.\n"
+"; blocks made in advance instead.\n"
 "; 1 = fixed (default), 0 = stock game behavior\n"
 "Suballocate = 1\n"
 "\n"
 "; Press this key while playing to switch Suballocate on or off, for\n"
-"; comparing the two in one session. A rising chime means on, a falling one\n"
-"; off, and the new value is saved to Suballocate above. F1-F12, a\n"
-"; letter, or Mouse4 / Mouse5 (the mouse's side buttons); empty = off.\n"
+"; comparing the two in one session (rising chime = on, falling = off).\n"
+"; F1-F12, a letter, or Mouse4 / Mouse5; empty = off.\n"
 "ToggleKey = F9\n"
 "\n"
-"; (read at launch) At a streaming boundary the game's copy queue uploads\n"
-"; the new area's data while the graphics queue waits for those uploads.\n"
-"; This creates the copy queue at high priority so they finish sooner.\n"
-"; (Lift test: about 25% fewer uneven frames.)\n"
-"; 1 = on (default), 0 = the game's normal priority\n"
+"; (read at launch) Create the game's copy queue at high priority, so new\n"
+"; areas' uploads finish sooner. 1 = on (default), 0 = the game's priority\n"
 "RaiseCopyQueue = 1\n"
 "\n"
 "; (read at launch) The large blocks in graphics memory: their size (MB,\n"
-"; 16-256), how many are made when the game starts (0-16; more are added\n"
-"; in the background before they're needed), and the most they may total\n"
-"; (MB, 256-16384). At that limit, further requests are left as the game\n"
-"; made them, so this caps the extra graphics memory the fix can hold.\n"
+"; 16-256), how many are made when the game starts (0-16), and the most they\n"
+"; may total (MB, 256-16384).\n"
 "BlockMB = 128\n"
 "PrewarmBlocks = 4\n"
 "MaxPoolMB = 4096\n"
 "\n"
 "; (read at launch) The largest single resource carved out of a block (KB,\n"
-"; 64-16384; never more than half a block). Larger ones stay as the game\n"
-"; made them.\n"
+"; 64-16384; never more than half a block).\n"
 "MaxResourceKB = 16384\n"
 "\n"
-"; (read at launch) The same for the small buffers the CPU and GPU pass\n"
-"; data through (system memory, not graphics memory): block size (MB,\n"
-"; 4-64) and the most they may total (MB, 16-2048).\n"
+"; (read at launch) The same for CPU-visible buffers (system memory): block\n"
+"; size (MB, 4-64) and the most they may total (MB, 16-2048).\n"
 "HostBlockMB = 32\n"
 "MaxHostPoolMB = 512\n"
 "\n"
-"\n"
 "[Reflex]\n"
 "\n"
-"; (read at launch) NVIDIA Reflex, which the game runs with no menu option.\n"
-"; It paces each frame to keep the queue of finished frames empty, so every\n"
-"; small hitch reaches the screen; without it, most of the frames left over\n"
-"; from a streaming boundary don't (lift test: half as many long frames on\n"
-"; screen, for about 0.5 ms more latency at a 163 fps cap). 0 keeps NVIDIA's\n"
-"; Reflex plugin (sl.reflex.dll) from loading; the file is not touched.\n"
-"; 0 = off (default), 1 = the game's choice\n"
-"Reflex = 0\n"
-"\n"
-"\n"
-"; ============================================================================\n"
-";  ENGINE SETTINGS - the game's own options, set in the running game\n"
-"; ============================================================================\n"
-"\n"
-"[Engine]\n"
-"\n"
-"; Written into the running game a few seconds after it starts, and kept\n"
-"; that way (logged). One per line, as Class.Field = value. Delete a line,\n"
-"; or put ; in front of it, and the game's own value is put back.\n"
-";\n"
-"; ForceLoadStreamingImmediate: the game normally stops a frame to finish\n"
-"; loading a texture it needs right now. Off, the frame goes on with a\n"
-"; slightly lower-detail version for a few frames until the sharp one is\n"
-"; in. With [Fix] on this takes the lift test's worst frame ~18 -> ~12 ms.\n"
-"TextureStreamingSettings.ForceLoadStreamingImmediate = 0\n"
-";\n"
-"; PoolSize: the game's texture pool, sized from the card it detects. With\n"
-"; [Fix] on, the mod lowers it on cards with less than about 8 GB, so the\n"
-"; game doesn't slow to a crawl at the memory limit (logged as TEXTURE POOL).\n"
-"; A PoolSize line here replaces that with your own value.\n"
-"; TextureStreamingSettings.PoolSize = 1800000\n"
-"\n"
+"; (read at launch) 1 = leave NVIDIA Reflex to the game (default; DLSS frame\n"
+"; generation needs it). 0 keeps NVIDIA's Reflex plugin (sl.reflex.dll) from\n"
+"; loading.\n"
+"Reflex = 1\n"
 "\n"
 "[Advanced]\n"
 "\n"
-"; Write a log to ishimurapatch.log (a fresh file every launch). At 128 MB\n"
-"; it becomes ishimurapatch.previous.log and a new one starts, so a long\n"
-"; session keeps the latest 128-256 MB.\n"
-";  0 = off\n"
-";  1 = what was hooked and any errors, then nothing more\n"
-";  2 = (default) also one HITCH line for every frame at least HitchMs\n"
-";      long, a STATS line every 30 seconds, and the mark key's MARK lines.\n"
-";      About 1 MB an hour; fine for long sessions.\n"
-";  3 = everything (read at launch): also every GPU memory request and\n"
-";      every frame, stamped in ms since the game started. Roughly 10-15 MB\n"
-";      a minute; turn it on to reproduce a problem, then send the log.\n"
+"; Write a log to glidepath.log (a fresh file every launch).\n"
+";  0 = off, 1 = what was hooked and any errors,\n"
+";  2 = (default) also a HITCH line per frame at least HitchMs long and a\n"
+";      STATS line every 30 seconds, 3 = everything (large; for bug reports)\n"
 "Logging = 2\n"
 "\n"
 "; A frame at least this long (ms) gets a HITCH line (Logging 2 and 3).\n"
 "HitchMs = 20\n"
 "\n"
-"; Press this key right after a stutter or anything odd (Logging 2 and 3):\n"
-"; a short beep, a numbered line with the time in ishimurapatch_marks.txt\n"
-"; for you to write what happened after it (the file is added to, never\n"
-"; replaced), and a matching MARK line in the log. At Logging = 3 the last\n"
-"; minute of the log is also saved to its own file,\n"
-"; ishimurapatch_capture_<date>_<time>.log. F1-F12, a letter, or Mouse4 /\n"
-"; Mouse5 (the mouse's side buttons); empty = off.\n"
+"; Press this key right after a stutter: a beep, a numbered line in\n"
+"; glidepath_marks.txt to write what happened, and a MARK line in the log.\n"
 "CaptureKey = F8\n"
 "\n"
-"; (read at launch) If the game crashes with a GPU error (its \"DirectX\n"
-"; error\" box), save a report for a bug report to\n"
-"; ishimurapatch_crash_<date>_<time>.log. A relaunch doesn't overwrite it;\n"
-"; the newest 10 are kept.\n"
-";  0 = off: no crash reports\n"
-";  1 = on (default): the reason, the mod's memory state, the last 30\n"
-";      seconds of frames and the end of the log. Costs nothing while you play.\n"
-";  2 = also, for a bad memory access, the address and what was there\n"
-";      (Windows' DRED). A very small GPU cost.\n"
-";  3 = also every GPU command, so the report shows what the GPU was doing\n"
-";      when it failed. About 2% of GPU time; for chasing a crash.\n"
+"; (read at launch) Save a report if the game crashes with a GPU error, to\n"
+"; glidepath_crash_<date>_<time>.log. 0 = off, 1 = on (default),\n"
+"; 2 = also Windows' DRED page faults, 3 = also every GPU command (slow)\n"
 "CrashInfo = 1\n"
 "\n"
-"\n"
-"; DEVELOPMENT (live). Cap how fast the game reads its own data archives,\n"
-"; in MB/s. At a streaming boundary the engine decompresses the new area\n"
-"; on the same worker threads the frame needs; capping the reads makes the\n"
-"; chunks arrive over more frames, so that work is spread out too. This is\n"
-"; what installing the game on a slow drive does, applied after the drive,\n"
-"; so only the game's own archives are affected. Reads are only delayed -\n"
-"; the data itself is never touched. Too low and textures arrive late. The\n"
-"; rate reached can land a little under the number set here.\n"
-"; 0 = off (default), or 25-8000\n"
-"DataReadMBs = 0\n"
-"\n"
-"; DEVELOPMENT (read at launch). Create the game's graphics queues at high\n"
-"; priority, so the GPU favours drawing the frame over the other queues'\n"
-"; work (streaming uploads, compute). An experiment.\n"
-"; 0 = off (default), 1 = on\n"
-"RaiseDirectQueue = 0\n"
-"\n"
-"; DEVELOPMENT (live). Also suballocate textures the GPU writes itself (UAV),\n"
-"; such as lighting volumes. Off by default: a GPU-written texture can be\n"
-"; compressed, and in reused memory it can start with an earlier resource's\n"
-"; leftover compression data (one report of a box of colored noise near a\n"
-"; store). GPU-written buffers have no compression data and are always\n"
-"; suballocated; the game makes these textures mostly while loading.\n"
-"; 0 = off (default), 1 = on\n"
+"; DEVELOPMENT (live). Also suballocate textures the GPU writes itself (UAV).\n"
+"; Off by default: compressed GPU-written textures in reused memory can show\n"
+"; leftover data. 0 = off (default), 1 = on\n"
 "SuballocateGpuWrittenTextures = 0\n"
 "\n"
-"; DEVELOPMENT (read at launch). Runs ishimurapatch_probe.dll (beside this\n"
-"; file) once each time it changes, from 20 seconds after the game starts:\n"
-"; reverse-engineering code that is rebuilt while the game runs. Without\n"
-"; the file this does nothing.\n"
-"; 0 = off (default), 1 = on\n"
-"Probe = 0\n";
+"; DEVELOPMENT (read at launch). Create the game's graphics queues at high\n"
+"; priority. 0 = off (default), 1 = on\n"
+"RaiseDirectQueue = 0\n";
 #endif
 
 // One reader for boot and live (the Mouse Fix rule). Every key falls back to
@@ -488,6 +483,8 @@ static void ReadConfig(Config& c, const Config& fb)
     if (c.maxFps > 0 && c.maxFps < 20) c.maxFps = 20;
     if (c.maxFps > 2000) c.maxFps = 2000;
     if (c.dataReadMBs && (c.dataReadMBs < 25 || c.dataReadMBs > 8000)) c.dataReadMBs = fb.dataReadMBs;
+    // GLIDEPATH: the Frostbite-only features stay off whatever the ini says
+    c.nEngine = 0; c.autoPool = 0; c.probe = 0; c.dataReadMBs = 0;
 }
 
 static void LoadConfig()
@@ -497,10 +494,10 @@ static void LoadConfig()
     char* slash = (n && n < MAX_PATH) ? strrchr(dir, '\\') : NULL;
     if (!slash) return;
     slash[1] = 0;
-    _snprintf_s(g_files.iniPath, sizeof(g_files.iniPath), _TRUNCATE, "%sishimurapatch.ini", dir);
-    _snprintf_s(g_files.logPath, sizeof(g_files.logPath), _TRUNCATE, "%sishimurapatch.log", dir);
-    _snprintf_s(g_files.marksPath, sizeof(g_files.marksPath), _TRUNCATE, "%sishimurapatch_marks.txt", dir);
-    _snprintf_s(g_files.memPath, sizeof(g_files.memPath), _TRUNCATE, "%sishimurapatch_memory.txt", dir);
+    _snprintf_s(g_files.iniPath, sizeof(g_files.iniPath), _TRUNCATE, "%sglidepath.ini", dir);
+    _snprintf_s(g_files.logPath, sizeof(g_files.logPath), _TRUNCATE, "%sglidepath.log", dir);
+    _snprintf_s(g_files.marksPath, sizeof(g_files.marksPath), _TRUNCATE, "%sglidepath_marks.txt", dir);
+    _snprintf_s(g_files.memPath, sizeof(g_files.memPath), _TRUNCATE, "%sglidepath_memory.txt", dir);
     GetLocalTime(&g_files.started);
     PoolTestStart(dir);
 
@@ -545,8 +542,8 @@ static void EnsureCs(LazyCs& l)
     else while (l.state != 2) Sleep(0);
 }
 
-// The log rolls: at LOG_SEGMENT_BYTES, ishimurapatch.log becomes
-// ishimurapatch.previous.log (replacing the one before) and a new one starts,
+// The log rolls: at LOG_SEGMENT_BYTES, glidepath.log becomes
+// glidepath.previous.log (replacing the one before) and a new one starts,
 // so a long Logging 3 session keeps going (and F8 keeps working) in at most
 // two segments on disk. Each new segment opens with the session's start
 // (everything up to "init done") and every setup line so far, so a segment,
@@ -705,7 +702,7 @@ static void LogWriteAt(LONGLONG stampTicks, const char* fmt, va_list ap)
         fwrite(text, 1, len, g_log.file);
         g_log.bytes += (long)len;
         if (!g_log.headDone || strncmp(text + pre, "setup:", 6) == 0) LogKeepHead(text, len);
-        if (!g_log.headDone && strstr(text + pre, "--- ishimurapatch init done ---")) g_log.headDone = true;
+        if (!g_log.headDone && strstr(text + pre, "--- glidepath init done ---")) g_log.headDone = true;
         if (g_log.bytes > LOG_SEGMENT_BYTES && g_log.bytes >= g_log.rollRetryAt) LogRoll();
         if (g_log.file) fflush(g_log.file);
     }
@@ -1264,7 +1261,7 @@ static SubBlock* SubGrow(SubPool& p, const char* why)
     {
         static volatile LONG serial[POOL_COUNT];   // a name DRED can report if the GPU faults in a block
         wchar_t nm[64];
-        swprintf_s(nm, L"Ishimura Patch %hs block %ld", p.name, InterlockedIncrement(&serial[&p - g_sub.pools]));
+        swprintf_s(nm, L"Glidepath %hs block %ld", p.name, InterlockedIncrement(&serial[&p - g_sub.pools]));
         heap->SetName(nm);
     }
     SubBlock* b = new SubBlock();
@@ -1743,7 +1740,7 @@ static void FillVram(ID3D12Device* dev)
     {
         ID3D12Heap* h = NULL;
         if (FAILED(o_CH ? o_CH(dev, &hd, IID_PPV_ARGS(&h)) : dev->CreateHeap(&hd, IID_PPV_ARGS(&h))) || !h) break;
-        h->SetName(L"Ishimura Patch FakeVramMB filler");
+        h->SetName(L"Glidepath FakeVramMB filler");
         heaps[made] = h;   // kept: released when the game closes
     }
     ID3D12Device1* d1 = NULL;
@@ -2568,7 +2565,7 @@ static DWORD WINAPI PresentHookThread(LPVOID param)
     WNDCLASSA wc = {};
     wc.lpfnWndProc = DefWindowProcA;
     wc.hInstance = g_files.module;
-    wc.lpszClassName = "ishimurapatch_probe";
+    wc.lpszClassName = "glidepath_probe";
     RegisterClassA(&wc);
     HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "", WS_POPUP, 0, 0, 8, 8, NULL, NULL, g_files.module, NULL);
     ID3D12CommandQueue* q = NULL;
@@ -2673,7 +2670,7 @@ static bool SameSetting(const SettingRef& r, const char* cls, const char* fld)
 // over it (0.3.11). So the budget is watched every second and the cap follows
 // it down (the game honours a new PoolSize the next time it streams, 10/28),
 // never up within a session. And the lowest budget is remembered per card in
-// ishimurapatch_memory.txt, so the next launch starts with the pool that fits:
+// glidepath_memory.txt, so the next launch starts with the pool that fits:
 //   [Memory] Card, LowMB (0 = none yet), Hold (sessions left before it may relax)
 //   [Last session] LowMB, Minutes, CrashedOver
 // Only while the game is the active window, from 30 s in (the launch reading
@@ -3110,7 +3107,7 @@ static DWORD WINAPI EarlyEngineThread(LPVOID)
 }
 
 // ----------------------------------------------------------------------------
-// The development probe: ishimurapatch_probe.dll beside the .asi holds
+// The development probe: glidepath_probe.dll beside the .asi holds
 // reverse-engineering code that changes often (now: the settings inspector,
 // see probe.cpp). This thread watches the file; each new version is copied
 // to %TEMP%, loaded, run once (ProbeRun) and unloaded, so a probe runs in
@@ -3130,7 +3127,7 @@ static DWORD WINAPI ProbeWatchThread(LPVOID)
     strncpy_s(src, sizeof(src), g_files.logPath, _TRUNCATE);
     char* slash = strrchr(src, '\\');
     if (!slash) return 0;
-    strcpy_s(slash + 1, src + sizeof(src) - slash - 1, "ishimurapatch_probe.dll");
+    strcpy_s(slash + 1, src + sizeof(src) - slash - 1, "glidepath_probe.dll");
     Sleep(20000);   // past the boot-time config parse
     FILETIME last = {};
     int gen = 0;
@@ -3144,7 +3141,7 @@ static DWORD WINAPI ProbeWatchThread(LPVOID)
         char dst[MAX_PATH];
         GetTempPathA(MAX_PATH, dst);
         char name[64];
-        _snprintf_s(name, sizeof(name), _TRUNCATE, "ishimurapatch_probe_%lu_%d.dll", GetCurrentProcessId(), ++gen);
+        _snprintf_s(name, sizeof(name), _TRUNCATE, "glidepath_probe_%lu_%d.dll", GetCurrentProcessId(), ++gen);
         strcat_s(dst, sizeof(dst), name);
         if (!CopyFileA(src, dst, FALSE)) { Log("PROBE: copy FAILED (%lu)", GetLastError()); continue; }
         HMODULE h = LoadLibraryA(dst);
@@ -3409,7 +3406,7 @@ static DWORD WINAPI QueueStatsThread(LPVOID)
 }
 
 // ----------------------------------------------------------------------------
-// The test mode: ishimurapatch_test.txt in the game folder lists runs, one
+// The test mode: glidepath_test.txt in the game folder lists runs, one
 // per launch, so a tester's whole test is that file and the released mod:
 //   [Test]  Next = 1, Seconds = 300 (a launch without a crash ends then),
 //           optional Folder (where results go; the desktop otherwise), and any
@@ -3427,7 +3424,7 @@ static DWORD WINAPI QueueStatsThread(LPVOID)
 //           budget falls by it (the texture pool test)
 // Settings go [Test] then [RunN] over the player's ini, which isn't changed.
 // A GPU crash, or Seconds without one, ends a launch with a box saying what
-// to do next, and the result, the log and any crash report go to "Ishimura
+// to do next, and the result, the log and any crash report go to "Glidepath
 // Patch test" on the desktop. A launch that ends without a result (the game
 // closed early) runs again, once. After the last run Next is 0, the folder is
 // zipped and the mod runs as the ini says. A run with DebugLayer = 1 is
@@ -3502,7 +3499,7 @@ static void PtRecord(int n, const char* result, const char* crashPath, bool copy
 
 static void PtBox(const char* text)
 {
-    MessageBoxA(NULL, text, "Ishimura Patch test", MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+    MessageBoxA(NULL, text, "Glidepath test", MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
 }
 // After the last test: the folder zipped beside itself with Windows' own tar
 // (in Windows 10 1803 and later), so the tester sends one file. False: no zip.
@@ -3538,8 +3535,8 @@ static void PtDoneText(char* text, size_t size)
     char zip[MAX_PATH];
     bool zipped = PtZip(zip, sizeof(zip));
     _snprintf_s(text, size, _TRUNCATE, "That was the last test - thank you!\n\n%s\n\nThe mod is back to your normal settings now.",
-        zipped ? "Everything is in \"Ishimura Patch test.zip\" on your desktop. Please send that file."
-               : "Everything is in the \"Ishimura Patch test\" folder on your desktop. Please send that folder "
+        zipped ? "Everything is in \"Glidepath test.zip\" on your desktop. Please send that file."
+               : "Everything is in the \"Glidepath test\" folder on your desktop. Please send that folder "
                  "(right-click it > Send to > Compressed (zipped) folder, and send the zip).");
 }
 static DWORD WINAPI PtDoneBox(LPVOID)
@@ -3607,7 +3604,7 @@ static void PtDrain()
                 if (err) InterlockedIncrement(&g_ptd.errors); else if (warn) InterlockedIncrement(&g_ptd.warnings);
                 if (err && !g_ptd.first[0]) strncpy_s(g_ptd.first, sizeof(g_ptd.first), m->pDescription, _TRUNCATE);
                 if (err && !g_ptd.firstPool[0] && (strstr(m->pDescription, "Heap") || strstr(m->pDescription, "Placed") ||
-                                                   strstr(m->pDescription, "Ishimura")))
+                                                   strstr(m->pDescription, "Glidepath")))
                     strncpy_s(g_ptd.firstPool, sizeof(g_ptd.firstPool), m->pDescription, _TRUNCATE);
                 int k = 0;
                 while (k < 256 && g_ptd.seen[k].n && g_ptd.seen[k].id != m->ID) ++k;
@@ -3650,7 +3647,7 @@ static void PtNextBox(const char* what)
 // At launch (LoadConfig, before the ini is read): is a test on, and which run?
 static void PoolTestStart(const char* gameDir)
 {
-    _snprintf_s(g_pt.state, sizeof(g_pt.state), _TRUNCATE, "%sishimurapatch_test.txt", gameDir);
+    _snprintf_s(g_pt.state, sizeof(g_pt.state), _TRUNCATE, "%sglidepath_test.txt", gameDir);
     int next = GetPrivateProfileIntA("Test", "Next", 0, g_pt.state);
     if (next < 1) return;
     char sec[16], probe[8];
@@ -3665,7 +3662,7 @@ static void PoolTestStart(const char* gameDir)
     char desk[MAX_PATH];   // where the folder goes: the desktop, or [Test] Folder (for trying the test out)
     GetPrivateProfileStringA("Test", "Folder", "", desk, sizeof(desk), g_pt.state);
     if (!desk[0] && FAILED(SHGetFolderPathA(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desk))) strcpy_s(desk, sizeof(desk), gameDir);
-    _snprintf_s(g_pt.out, sizeof(g_pt.out), _TRUNCATE, "%s\\Ishimura Patch test\\", desk);
+    _snprintf_s(g_pt.out, sizeof(g_pt.out), _TRUNCATE, "%s\\Glidepath test\\", desk);
     SHCreateDirectoryExA(NULL, g_pt.out, NULL);
     int running = GetPrivateProfileIntA("Test", "Running", 0, g_pt.state);
     int tries = running == next ? GetPrivateProfileIntA("Test", "Tries", 0, g_pt.state) : 0;
@@ -3750,7 +3747,7 @@ static void PtSqueeze(ID3D12Device* dev, int mb)
     {
         ID3D12Heap* h = NULL;
         if (FAILED(o_CH ? o_CH(dev, &hd, IID_PPV_ARGS(&h)) : dev->CreateHeap(&hd, IID_PPV_ARGS(&h))) || !h) break;
-        h->SetName(L"Ishimura Patch test squeeze");
+        h->SetName(L"Glidepath test squeeze");
         heaps[made] = h;
     }
     ID3D12Device1* d1 = NULL;
@@ -3803,9 +3800,9 @@ static DWORD WINAPI PoolTestTimer(LPVOID param)
 // and what was allocated there; 3: also the GPU work in flight). At 1 there is
 // no DRED and no GPU cost: the report has the reason, the mod's side and the frames. If the device is
 // removed (a GPU hang or fault: the game's "DirectX error" box), all of it
-// goes to ishimurapatch_crash_<date>_<time>.log, which a relaunch doesn't
+// goes to glidepath_crash_<date>_<time>.log, which a relaunch doesn't
 // overwrite, with the mod's own state. The pools' heaps carry names
-// ("Ishimura Patch DEFAULT block 3"), so a fault in one of them says so.
+// ("Glidepath DEFAULT block 3"), so a fault in one of them says so.
 // ----------------------------------------------------------------------------
 struct CrashState
 {
@@ -3827,7 +3824,7 @@ static void EnableDred()
     tried = true;
     if (g_cfg.crashInfo < 2)
     {
-        Log("CRASH INFO: on (a GPU crash is saved to ishimurapatch_crash_<date>_<time>.log; CrashInfo 2 adds Windows' DRED)");
+        Log("CRASH INFO: on (a GPU crash is saved to glidepath_crash_<date>_<time>.log; CrashInfo 2 adds Windows' DRED)");
         return;
     }
     typedef HRESULT (WINAPI* PFN_DEBUG)(REFIID, void**);
@@ -3840,7 +3837,7 @@ static void EnableDred()
         s->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
         s->Release();
         g_crash.dredOn = true;
-        Log("CRASH INFO: on (DRED page faults%s; a GPU crash is saved to ishimurapatch_crash_<date>_<time>.log)",
+        Log("CRASH INFO: on (DRED page faults%s; a GPU crash is saved to glidepath_crash_<date>_<time>.log)",
             g_cfg.crashInfo >= 3 ? " and breadcrumbs" : "");
     }
     else Log("CRASH INFO: DRED not available on this system - a GPU crash still gets a crash file, without the GPU's side");
@@ -3904,7 +3901,7 @@ static void CrashKeepNewest(const char* newest, int keep)
     char* slash = strrchr(dir, '\\');
     if (!slash) return;
     slash[1] = 0;
-    _snprintf_s(pat, sizeof(pat), _TRUNCATE, "%sishimurapatch_crash_*.log", dir);
+    _snprintf_s(pat, sizeof(pat), _TRUNCATE, "%sglidepath_crash_*.log", dir);
     char names[64][64]; int n = 0;
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pat, &fd);
@@ -3937,7 +3934,7 @@ static void WriteCrashFile(HRESULT reason, const char* seenBy)
     double upS = Ms(Now() - g_qpc0) / 1000.0;
     const char* meaning;
     const char* name = RemovedReason(reason, &meaning);
-    fprintf(f, "Ishimura Patch v%s%s (build %s) - crash report\n", MOD_VERSION, BUILD_KIND, BUILD_STAMP);
+    fprintf(f, "Glidepath v%s%s (build %s) - crash report\n", MOD_VERSION, BUILD_KIND, BUILD_STAMP);
     fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d, %.0f s after the game started (seen by %s)\n\n",
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, upS, seenBy);
     fprintf(f, "WHAT HAPPENED\nThe game's graphics device was removed: %s (0x%08lX): %s.\n\n", name, (unsigned long)reason, meaning);
@@ -3969,7 +3966,7 @@ static void WriteCrashFile(HRESULT reason, const char* seenBy)
                 for (int k = 0; node && k < 40; node = node->pNext, ++k)
                 {
                     char nm[160]; Wide(nm, sizeof(nm), node->ObjectNameA, node->ObjectNameW);
-                    if (strncmp(nm, "Ishimura Patch", 14) == 0) ours = true;
+                    if (strncmp(nm, "Glidepath", 14) == 0) ours = true;
                     fprintf(f, "    %s: %s\n", AllocType(node->AllocationType), nm);
                 }
             }
@@ -4041,7 +4038,7 @@ static void WriteCrashFile(HRESULT reason, const char* seenBy)
         {
             buf[got] = 0;
             char* start = take < len ? strchr(buf, '\n') : NULL;
-            fprintf(f, "THE END OF ishimurapatch.log\n%s", start ? start + 1 : buf);
+            fprintf(f, "THE END OF glidepath.log\n%s", start ? start + 1 : buf);
             free(buf);
         }
     }
@@ -4496,7 +4493,7 @@ static void CaptureCopy(FILE* out, char* text, double from, bool* header, bool* 
         char* bar = (char*)memchr(line, '|', n < 16 ? n : 16);
         double stamp = bar ? atof(line) : -1.0;
         bool setup = strstr(line, "| setup:") != NULL;
-        bool done = *header && strstr(line, "--- ishimurapatch init done ---") != NULL;
+        bool done = *header && strstr(line, "--- glidepath init done ---") != NULL;
         if (end) *end = '\n';
         bool inWindow = stamp >= from;
         if (!*header && inWindow && !*said) { fputs("... (the log up to the last minute left out, setup lines kept)\r\n", out); *said = true; }
@@ -4555,7 +4552,7 @@ static DWORD WINAPI CaptureLog(LPVOID param)
             bool started = false;   // its start and setup lines are in the copy above
             while (line && fgets(line, 65536, p))
             {
-                if (!started) { started = strstr(line, "--- ishimurapatch init done ---") != NULL; continue; }
+                if (!started) { started = strstr(line, "--- glidepath init done ---") != NULL; continue; }
                 double stamp = StampOf(line);
                 if (stamp < 0 || stamp < from || strstr(line, "| setup:")) continue;
                 if (!said) { fputs("... (the log up to the last minute left out, setup lines kept)\r\n", out); said = true; }
@@ -4677,7 +4674,7 @@ static void PlayChime(Chime which)
     if (wav) PlaySoundA((LPCSTR)wav, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
 }
 
-// One line per mark in ishimurapatch_marks.txt, for the player to write what
+// One line per mark in glidepath_marks.txt, for the player to write what
 // happened after it. Unlike the log it is added to, never replaced, so a
 // relaunch can't lose the marks; each launch with a mark gets its own header.
 static void WriteMark(int n, const SYSTEMTIME& st)
@@ -4687,14 +4684,14 @@ static void WriteMark(int n, const SYSTEMTIME& st)
     FILE* f = _fsopen(g_files.marksPath, "a", _SH_DENYWR);
     if (!f) return;
     if (fresh)
-        fprintf(f, "Ishimura Patch marks: one line for each press of the mark key (F8 by default).\n"
+        fprintf(f, "Glidepath marks: one line for each press of the mark key (F8 by default).\n"
                    "Write what happened and where after each one, then send this file with your\n"
-                   "ishimurapatch.log. For example:\n"
+                   "glidepath.log. For example:\n"
                    "  mark 1 - 14:02:11 - enemy in the floor at Medical entrance\n");
     if (!headed)
     {
         const SYSTEMTIME& s = g_files.started;
-        fprintf(f, "\n=== game started %04d-%02d-%02d %02d:%02d (Ishimura Patch v%s) ===\n",
+        fprintf(f, "\n=== game started %04d-%02d-%02d %02d:%02d (Glidepath v%s) ===\n",
             s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute, MOD_VERSION);
         headed = true;
     }
@@ -5005,9 +5002,9 @@ static DWORD WINAPI InitThread(LPVOID)
     char ts[64] = {0};
     ctime_s(ts, sizeof(ts), &now);
     if (ts[0]) { size_t n = strlen(ts); if (n && ts[n - 1] == '\n') ts[n - 1] = '\0'; }
-    Log("--- Ishimura Patch v%s%s (build %s) --- %s", MOD_VERSION, BUILD_KIND, BUILD_STAMP, ts);
-    Log(g_files.iniCreated ? "ishimurapatch.ini not found - created with defaults"
-                           : "config loaded from ishimurapatch.ini");
+    Log("--- Glidepath v%s%s (build %s) --- %s", MOD_VERSION, BUILD_KIND, BUILD_STAMP, ts);
+    Log(g_files.iniCreated ? "glidepath.ini not found - created with defaults"
+                           : "config loaded from glidepath.ini");
 #ifdef TEST_BUILD
     Log("config: MemoryFix = %d | StreamingFix = %d | ToggleKey = %s | CaptureKey = %s | Logging = %d (the rest: defaults)",
         g_cfg.suballocate, g_cfg.nEngine ? 1 : 0, g_cfg.toggleKey[0] ? g_cfg.toggleKey : "(off)",
@@ -5034,11 +5031,8 @@ static DWORD WINAPI InitThread(LPVOID)
         WIN32_FILE_ATTRIBUTE_DATA fa = {};
         GetFileAttributesExA(exe, GetFileExInfoStandard, &fa);
         unsigned long long size = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-        // Each store's exe has its own size; one that matches neither is a game update or a changed exe
-        const char* build = size == 423070256ull ? "the Steam build"
-                          : size == 399984176ull ? "the EA App build"
-                          : "not a known Steam or EA App build";
-        Log("game: %s (%llu bytes, %s)", exe, size, build);
+        // GLIDEPATH: no per-game build check - nothing here depends on the game's code
+        Log("game: %s (%llu bytes)", exe, size);
     }
     {
         char cpu[96] = "CPU n/a";
@@ -5057,27 +5051,8 @@ static DWORD WINAPI InitThread(LPVOID)
             cpu, si.dwNumberOfProcessors, ms.ullTotalPhys / 1073741824.0, ms.ullAvailPhys / 1073741824.0,
             win, ver[0] ? ", " : "", ver);
     }
-    {
-        // The ASI loader's names this game loads at startup. The mod ships as dinput8.dll since 0.3.10
-        // (winmm.dll before); an update that kept the old file leaves two loaders in the folder.
-        static const char* const LOADERS[] = { "dinput8.dll", "winmm.dll", "version.dll" };
-        char dir[MAX_PATH], found[96] = "";
-        strncpy_s(dir, sizeof(dir), g_files.iniPath, _TRUNCATE);
-        char* slash = strrchr(dir, '\\');
-        int n = 0;
-        if (slash)
-            for (const char* name : LOADERS)
-            {
-                strcpy_s(slash + 1, dir + sizeof(dir) - (slash + 1), name);
-                if (GetFileAttributesA(dir) != INVALID_FILE_ATTRIBUTES)
-                    _snprintf_s(found + strlen(found), sizeof(found) - strlen(found), _TRUNCATE, "%s%s", n++ ? ", " : "", name);
-            }
-        if (n > 1)
-            Log("LOADER: %s are in the game folder - more than one ASI loader? Since 0.3.10 the mod ships dinput8.dll: "
-                "delete winmm.dll if it came from an older Ishimura Patch", found);
-        else
-            Log("loader: %s", n ? found : "none of dinput8.dll, winmm.dll, version.dll in the game folder");
-    }
+    // GLIDEPATH: loaded as version.dll (proxy.cpp); the Engine.ini step ran in DllMain
+    Log("%s", g_ueSummary[0] ? g_ueSummary : "UE: (nothing done)");
     if (g_pt.v)
         Log("POOL TEST: test %d of %d - %s (try %d) | results to %s", g_pt.n, g_pt.count, g_pt.v->name, g_pt.tries, g_pt.out);
     {   // OptiScaler's frame generation needs NVIDIA Reflex, which Reflex = 0 keeps out (trexy, I15; Q37)
@@ -5090,7 +5065,7 @@ static DWORD WINAPI InitThread(LPVOID)
             if (GetFileAttributesA(opti) != INVALID_FILE_ATTRIBUTES)
                 Log(g_cfg.reflex ? "OptiScaler found (OptiScaler.ini in the game folder), Reflex = 1"
                                  : "OptiScaler found (OptiScaler.ini in the game folder) with Reflex = 0: if you use its frame "
-                                   "generation, set Reflex = 1 in ishimurapatch.ini - frame gen needs it");
+                                   "generation, set Reflex = 1 in glidepath.ini - frame gen needs it");
         }
     }
     Log("clock: QPC frequency %lld, qpc0 %lld (stamps are ms since qpc0; PresentMon's TimeInQPC is the same clock)",
@@ -5119,8 +5094,7 @@ static DWORD WINAPI InitThread(LPVOID)
                 HookExport(sys, "D3D12CreateDevice", (void*)h_D3D12CreateDeviceSys,
                            (void**)&o_D3D12CreateDeviceSys, "D3D12CreateDevice (Windows' own)");
         }
-        HookExport("ntdll.dll", "NtReadFile", (void*)h_NtReadFile, (void**)&o_NtReadFile,
-                   "file reads (NtReadFile, for [Advanced] DataReadMBs)");
+        // GLIDEPATH: no NtReadFile hook - the read throttle targets Frostbite's archives
         if (!g_cfg.reflex)
         {
             if (GetModuleHandleA("sl.reflex.dll")) Log("REFLEX: sl.reflex.dll already loaded - too late to keep it out this session");
@@ -5128,19 +5102,17 @@ static DWORD WINAPI InitThread(LPVOID)
         }
     }
 
-    Log("--- ishimurapatch init done ---");
+    Log("--- glidepath init done ---");
 
     HANDLE t;
-    if ((g_cfg.nEngine || g_cfg.suballocate) && (t = CreateThread(NULL, 0, EarlyEngineThread, NULL, 0, NULL))) CloseHandle(t);
+    // GLIDEPATH: no EarlyEngineThread / EngineThread / probe - they read and write
+    // Frostbite's settings objects in the game's memory (frostbite.h)
     if ((t = CreateThread(NULL, 0, FallbackThread, NULL, 0, NULL))) CloseHandle(t);
     if ((t = CreateThread(NULL, 0, QueueStatsThread, NULL, 0, NULL))) CloseHandle(t);
     if (o_NtReadFile && (t = CreateThread(NULL, 0, ThrottleThread, NULL, 0, NULL))) CloseHandle(t);
     if (g_cfg.logging >= 3 && g_ring)
         if ((t = CreateThread(NULL, 0, WriterThread, NULL, 0, NULL))) CloseHandle(t);
     if ((t = CreateThread(NULL, 0, KeyThread, NULL, 0, NULL))) CloseHandle(t);
-    if (g_cfg.probe && (t = CreateThread(NULL, 0, ProbeWatchThread, NULL, 0, NULL))) CloseHandle(t);
-    g_engineWake = CreateEventA(NULL, FALSE, FALSE, NULL);
-    if (g_engineWake && (t = CreateThread(NULL, 0, EngineThread, NULL, 0, NULL))) CloseHandle(t);
     if ((t = CreateThread(NULL, 0, IniWatchThread, NULL, 0, NULL))) CloseHandle(t);
     return 0;
 }
@@ -5153,6 +5125,24 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
         // rule): config I/O, LoadLibrary and hooking all run in InitThread.
         DisableThreadLibraryCalls(h);
         g_files.module = h;
+        // GLIDEPATH: the game's Engine.ini has to be written before the engine
+        // reads its config, so here rather than in InitThread (kernel32 + CRT
+        // only, see ue5.cpp). A missing glidepath.ini is created first.
+        {
+            char ini[MAX_PATH] = {};
+            DWORD n = GetModuleFileNameA(h, ini, MAX_PATH);
+            char* slash = (n && n < MAX_PATH) ? strrchr(ini, '\\') : NULL;
+            if (slash)
+            {
+                strcpy_s(slash + 1, ini + sizeof(ini) - (slash + 1), "glidepath.ini");
+                if (GetFileAttributesA(ini) == INVALID_FILE_ATTRIBUTES)
+                {
+                    FILE* f = NULL;
+                    if (fopen_s(&f, ini, "wb") == 0 && f) { fputs(DEFAULT_INI, f); fclose(f); g_files.iniCreated = true; }
+                }
+                UeApplyEngineIni(ini, g_ueSummary, sizeof(g_ueSummary));
+            }
+        }
         // vtable detours and resident threads: this module must never unload
         HMODULE pin = NULL;
         GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
