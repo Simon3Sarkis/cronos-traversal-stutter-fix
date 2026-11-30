@@ -99,7 +99,7 @@ static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), log
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.2.0";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.2.1";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -398,7 +398,23 @@ static const char* DEFAULT_INI =
 "\n"
 "; DEVELOPMENT (read at launch). Create the game's graphics queues at high\n"
 "; priority. 0 = off (default), 1 = on\n"
-"RaiseDirectQueue = 0\n";
+"RaiseDirectQueue = 0\n"
+"\n"
+"[Diagnostics]\n"
+"\n"
+"; (read at launch) Hitch recorder: for every HITCH line, write what the\n"
+"; game's main threads were doing during that frame to glidepath_hitches.txt\n"
+"; (a new file each launch). It looks at them about 1000 times a second, which\n"
+"; costs a little CPU, so leave it off unless you're chasing a stutter.\n"
+"; tools\\symbolize.py turns the addresses into function names.\n"
+"; 0 = off (default), 1 = on\n"
+"HitchRecorder = 0\n"
+"\n"
+"; (read at launch) How often the threads are looked at, per second (100-4000).\n"
+"SampleHz = 1000\n"
+"\n"
+"; (read at launch) The threads to look at, by the start of their name.\n"
+"Threads = GameThread,RenderThread,RHIThread\n";
 #endif
 
 // One reader for boot and live (the Mouse Fix rule). Every key falls back to
@@ -967,6 +983,11 @@ static PFN_CPR  o_CPR;  static PFN_CPR1 o_CPR1; static PFN_CPR2 o_CPR2;
 static PFN_CRR  o_CRR;  static PFN_CRR1 o_CRR1; static PFN_CRR2 o_CRR2;
 static PFN_RES  o_MakeResident, o_Evict;
 static PFN_ENQ  o_Enqueue;
+
+// GLIDEPATH: the hitch recorder (sampler.cpp; [Diagnostics] HitchRecorder, off by default)
+void SamplerSetLog(void (*fn)(const char*, ...));
+void SamplerInit(const char* ini, const char* dir);
+void SamplerOnHitch(LONGLONG frameEnd, LONGLONG frameTicks, double atMs);
 
 // ----------------------------------------------------------------------------
 // Pipelines and command allocators: timed and counted, never changed. A
@@ -2285,6 +2306,7 @@ static void OnFrame()
     g_stats.createMs += Ms(ct); g_stats.waitMs += Ms(wt);
     g_stats.psos += psos; g_stats.psoMs += psoMs; if (psoLongest > g_stats.psoLongest) g_stats.psoLongest = psoLongest;
     if (hitch) g_stats.hitches++;
+    if (hitch) SamplerOnHitch(now, ft, Ms(now - g_qpc0));   // GLIDEPATH: what the game's threads were doing
 
     if (g_cfg.logging >= 3 && g_ring)
     {
@@ -5104,6 +5126,8 @@ static DWORD WINAPI InitThread(LPVOID)
         if (slash) slash[1] = 0;
         PsoSetLog(Log);
         PsoInit(g_files.iniPath, dir);
+        SamplerSetLog(Log);
+        SamplerInit(g_files.iniPath, dir);
     }
     if (g_pt.v)
         Log("POOL TEST: test %d of %d - %s (try %d) | results to %s", g_pt.n, g_pt.count, g_pt.v->name, g_pt.tries, g_pt.out);
