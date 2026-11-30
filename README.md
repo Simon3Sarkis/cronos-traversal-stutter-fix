@@ -1,78 +1,72 @@
-# STAR WARS Galactic Racer - Traversal Stutter Fix
+# Townfall - Traversal Stutter Fix
 
 **Based on [Ishimura Patch](https://github.com/lukeman3000/ishimura-patch) by lukeman3000.**
 This is a separate fork (its engine is called Glidepath), not Ishimura Patch and not an
 official version of it. See [LICENSE](LICENSE) - Ishimura Patch's license, included
 unchanged as it requires.
 
-Unofficial fan-made fix. Not affiliated with or endorsed by Lucasfilm, Disney, Fuse
-Games or Epic Games.
+Unofficial fan-made fix. Not affiliated with or endorsed by Townfall's developers or
+Epic Games.
 
-Removes the **traversal stutter** in STAR WARS Galactic Racer (PC, DirectX 12): the
-hitches mid-race when the game streams in a new section of track and creates hundreds
-of small GPU resources in one frame. Since v0.2.0 it also removes most of the
-**shader hitches at scene changes** (race start, new track sections, cutscenes) from
-the second session on.
+Reduces the stutter in Townfall (PC, DirectX 12, Unreal Engine 5.6): the hitches when
+the game streams in a new area and creates hundreds of small GPU resources in one
+frame, and, from the second session on, the shader compiles at scene changes.
 
 ## Results (RTX 4090, Ryzen 9 9950X3D)
 
-**Traversal** - from a cold first boot (shader caches cleared), with only this fix
-installed: no traversal hitches while racing. In a 30-second stretch the game created
-about 17,500 GPU resources and no frame went over 17 ms.
+With this fix, second session (shaders preloaded), after loading:
 
-**Shaders** (v0.2.0) - second session, against the same route without the preload:
+- No hitch over 28 ms; most sessions none over 26 ms.
+- Shader compile hitches gone: about 5,300 requests per session answered with a
+  pipeline that was already built.
 
-| | Without | With |
-|---|---|---|
-| Hitches after loading | 152 | 38 |
-| Hitches of 60 ms or more | 35 | 8 |
-| Worst hitch | 388 ms | 136 ms |
+Without it the same areas hitched from GPU memory requests and mid-game shader
+compiles (up to 41 ms with the traversal part alone, more without).
 
-The first session after installing records the game's shaders and still hitches at
-scene changes it hasn't seen yet. Every session adds what it meets for the first time.
+**Known limit:** when a new area streams in, its game objects start up (their
+`BeginPlay` scripts, sounds, navigation) on the game thread in one go. That costs a
+frame or two of about 20 ms. It is the game's own code: a frame cap, Reflex off and
+every streaming setting in this engine build were tried and none removes it
+(measured with the hitch recorder below).
 
 Tested on one PC so far. Reports from other hardware are welcome - attach `glidepath.log`.
 
 ## Install
 
 1. Download the latest release.
-2. Copy `version.dll` and `glidepath.ini` into
-   `STAR WARS Galactic Racer\Griffin\Binaries\Win64\`
-   (the folder with `SWGR-Win64-Shipping.exe`).
-3. Play. `glidepath.log` in the same folder shows what was applied.
+2. Copy `winmm.dll` and `glidepath.ini` into
+   `Townfall\Townfall\Binaries\Win64\`
+   (the folder with `Townfall-Win64-Shipping.exe`).
+3. Play twice: the first session records the game's shaders, the second is the smooth
+   one. `glidepath.log` in the same folder shows what was applied.
 
-**Uninstall:** delete `version.dll`, `glidepath.ini` and `glidepath_pipelines.bin`
-from that folder.
+**Uninstall:** delete `winmm.dll`, `glidepath.ini` and `glidepath_pipelines.bin` from
+that folder.
 
-If you used other stutter fixes before, remove them first (another `version.dll`, or
-SCSKiller's `d3d12.dll` with its traversal fix on), so two tools don't do the same job.
-SCSKiller can stay installed in record-only mode.
+Townfall doesn't load `version.dll` at startup, so this fix loads as `winmm.dll`.
+Remove other stutter fixes first (SCSKiller's `d3d12.dll`, for example): SCSKiller also
+holds pipelines, and two tools doing that at once isn't tested. No anti-cheat was found
+in the game's files.
 
 ## How it works
 
 - **GPU memory suballocation** (from Ishimura Patch): the game's small GPU memory
   requests are carved out of a few large blocks made ahead of time, instead of each
   one being a slow round trip to Windows and the driver.
-- **Engine settings at every launch**: the game deletes its `Engine.ini` when it exits,
+- **Engine settings at every launch**: Townfall deletes its `Engine.ini` when it exits,
   so a hand-edited one only lasts one launch. The fix writes its settings into it at
-  every launch, before the engine reads it - so it also works on a first boot.
-  Included: NVIDIA Aftermath crash tracking off (it slows every GPU memory request),
-  smoother level streaming, ray tracing shaders compiled in the background instead of
-  stalling the frame.
-- **Shader preloading** (v0.2.0): every shader pipeline the game builds is recorded
-  in `glidepath_pipelines.bin` (beside the DLL, around 300 MB). At the next launch,
-  once the game has made its own first pipelines, the recorded ones are built on 4
-  background threads, and every pipeline is kept: when the game asks for one that
-  already exists it gets it back at once instead of a new compile. The file holds the
-  game's own compiled shaders, so it is made on your PC by playing and never shared.
-  Holding the pipelines costs about 1-1.5 GB of RAM. If the driver refuses one, the
-  preload stops and the game carries on as without it.
+  every launch, before the engine reads it. Included: NVIDIA Aftermath crash tracking
+  off, smoother level streaming, ray tracing shaders compiled in the background.
+- **Shader preloading**: every shader pipeline the game builds is recorded in
+  `glidepath_pipelines.bin` (beside the DLL, around 240 MB). At the next launch, once
+  the game has made its own first pipelines, the recorded ones are built on 4
+  background threads, and when the game asks for one that already exists it gets it
+  back at once. The file holds the game's own compiled shaders, so it is made on your
+  PC by playing and never shared. Holding the pipelines costs about 1-1.5 GB of RAM.
 - Logs every hitch to `glidepath.log`, with what caused it, and saves a report if the
   GPU crashes.
 
-Nothing in the game's files or code is modified. The fix loads as `version.dll` and
-hooks only Direct3D 12. The game has no anti-cheat; still, it's your call whether to
-use mods in online modes.
+Nothing in the game's files or code is modified. The fix hooks only Direct3D 12.
 
 ## Settings
 
@@ -80,26 +74,34 @@ Everything is in `glidepath.ini` and on by default. **F9** switches the memory f
 and off while playing (rising chime = on), **F8** marks a stutter in the log.
 `[Shaders] Preload = 0` turns the shader preloading off (recording carries on).
 
+**Chasing a stutter:** `[Diagnostics] HitchRecorder = 1` (off by default; it costs a
+little CPU) writes what the game's main threads were doing during every hitch to
+`glidepath_hitches.txt`. `python tools\symbolize.py glidepath_hitches.txt` turns the
+addresses into function names - Townfall ships `Townfall-Win64-Shipping.pdb`, so they
+are the engine's own - and `python tools\hitch_summary.py <file>.symbolized.txt` sums
+each hitch up per thread.
+
 ## Building
 
 `build.bat` (Visual Studio or Build Tools 2022, "Desktop development with C++").
-Output: `dist\version.dll` (and the same file as `dist\winmm.dll`, for games that don't
-load `version.dll`).
+Output: `dist\winmm.dll` (and the same file as `dist\version.dll`).
 
 ## Changes from Ishimura Patch
 
 Marked `GLIDEPATH` in the source.
 
-- Loads as `version.dll` or `winmm.dll` (`proxy.cpp`; export list generated by
+- Loads as `winmm.dll` or `version.dll` (`proxy.cpp`; export list generated by
   `tools/gen_proxy.py` from Windows' own DLLs) and passes their functions through.
-- `ue5.cpp`: writes the game's `Engine.ini` at launch from `[UE.SystemSettings]`.
-- `pso.cpp`: records the game's pipelines (CreatePipelineState, CreateRootSignature),
-  preloads them at the next launch and hands back pipelines that already exist.
+- `ue5.cpp`: writes the game's `Engine.ini` at launch from `[UE.SystemSettings]`, as
+  one block that is replaced whole each time.
+- `pso.cpp`: records the game's pipelines, preloads them at the next launch and hands
+  back pipelines that already exist.
+- `sampler.cpp`: the hitch recorder.
 - Dead Space / Frostbite-only parts left out: engine settings in memory
   (`frostbite.h`), the texture pool cap, the data read throttle, the development
   probe. Reflex is left to the game.
 - Unreal Engine default settings (`glidepath.default.ini`) and this game's profile
-  (`profiles/StarWarsGalacticRacer.ini`).
+  (`profiles/Townfall.ini`).
 
 ## Credits
 
