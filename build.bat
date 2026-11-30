@@ -1,5 +1,6 @@
 @echo off
-rem Builds dist\version.dll (x64) - Glidepath. Needs Visual Studio (or the
+rem Builds dist\winmm.dll (x64) - Glidepath - and the same file as
+rem dist\version.dll (use whichever the game loads). Needs Visual Studio (or the
 rem Build Tools) with the "Desktop development with C++" workload; run from
 rem anywhere. Based on Ishimura Patch's build.bat.
 setlocal
@@ -18,10 +19,12 @@ for /f %%h in ('git rev-parse --short HEAD 2^>nul') do set "BUILD_ID=%%h"
 git diff --quiet HEAD -- 2>nul
 if errorlevel 1 if not "%BUILD_ID%"=="no git" set "BUILD_ID=%BUILD_ID% + local changes"
 > dist\build_id.h echo #define BUILD_ID "%BUILD_ID%"
-cl /nologo /LD /O2 /MT /EHsc /W3 /std:c++17 /Idist /Fodist\obj\ /Fedist\version.dll ^
+rem proxy_exports.h / glidepath.def come from tools\gen_proxy.py (committed)
+cl /nologo /LD /O2 /MT /EHsc /W3 /std:c++17 /Idist /Fodist\obj\ /Fedist\winmm.dll ^
    glidepath.cpp ue5.cpp proxy.cpp vtindex.c ^
    third_party\minhook\src\hook.c third_party\minhook\src\buffer.c ^
    third_party\minhook\src\trampoline.c third_party\minhook\src\hde\hde64.c ^
-   /link /DEF:version.def || exit /b 1
-del /q dist\version.exp dist\version.lib 2>nul
-echo Built dist\version.dll
+   /link /DEF:glidepath.def || exit /b 1
+del /q dist\winmm.exp dist\winmm.lib 2>nul
+copy /y dist\winmm.dll dist\version.dll >nul || exit /b 1
+echo Built dist\winmm.dll (and the same file as dist\version.dll)

@@ -80,18 +80,20 @@
 #include "third_party/minhook/include/MinHook.h"
 
 #pragma comment(lib, "user32.lib")
-// GLIDEPATH: this DLL *is* version.dll, so version.lib would make it import
-// itself; the three calls go to Windows' version.dll through proxy.cpp.
+// GLIDEPATH: this DLL *is* winmm.dll or version.dll, so winmm.lib / version.lib
+// would make it import itself; these calls go to Windows' own DLLs through proxy.cpp.
 extern "C" DWORD GP_GetFileVersionInfoSizeA(LPCSTR, LPDWORD);
 extern "C" BOOL  GP_GetFileVersionInfoA(LPCSTR, DWORD, DWORD, LPVOID);
 extern "C" BOOL  GP_VerQueryValueA(LPCVOID, LPCSTR, LPVOID*, PUINT);
+extern "C" BOOL  GP_PlaySoundA(LPCSTR, HMODULE, DWORD);
 #define GetFileVersionInfoSizeA GP_GetFileVersionInfoSizeA
 #define GetFileVersionInfoA     GP_GetFileVersionInfoA
 #define VerQueryValueA          GP_VerQueryValueA
+#undef PlaySound
+#define PlaySoundA              GP_PlaySoundA
 void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN);   // ue5.cpp
 static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), logged by InitThread
 #pragma comment(lib, "advapi32.lib")   // RegGetValue, for the SYSTEM line
-#pragma comment(lib, "winmm.lib")   // PlaySound, for the toggle chime
 #pragma comment(lib, "shell32.lib")   // SHGetFolderPath, for the pool test's desktop folder
 
 // The version only changes when a version is released. Which build this is

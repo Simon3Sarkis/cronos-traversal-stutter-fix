@@ -1,66 +1,89 @@
-# Glidepath
+# STAR WARS Galactic Racer - Traversal Stutter Fix
 
 **Based on [Ishimura Patch](https://github.com/lukeman3000/ishimura-patch) by lukeman3000.**
-Glidepath is a separate fork for Unreal Engine 5 games. It is not Ishimura Patch and
-is not an official version of it. See [LICENSE](LICENSE) (Ishimura Patch's license,
-included unchanged as it requires).
+This is a separate fork (its engine is called Glidepath), not Ishimura Patch and not an
+official version of it. See [LICENSE](LICENSE) - Ishimura Patch's license, included
+unchanged as it requires.
 
-Glidepath reduces **traversal stutter** in Unreal Engine 5 games on DirectX 12: the
-hitches when a game streams in a new area and creates hundreds of small GPU
-resources in one frame.
+Unofficial fan-made fix. Not affiliated with or endorsed by Lucasfilm, Disney, Fuse
+Games or Epic Games.
 
-## How it works
+Removes the **traversal stutter** in STAR WARS Galactic Racer (PC, DirectX 12): the
+hitches mid-race when the game streams in a new section of track and creates hundreds
+of small GPU resources in one frame.
 
-- **Suballocation** (from Ishimura Patch): the game's small GPU memory requests
-  are carved out of a few large blocks made ahead of time, instead of each one
-  being a slow round trip to Windows and the driver.
-- **Engine settings**: Unreal reads console variables from the player's
-  `Engine.ini`. Some games delete that file when they exit, so Glidepath writes
-  its settings into it at **every launch, before the engine starts** - which
-  also covers the very first boot. Only Glidepath's keys are changed.
-- **NVIDIA Aftermath off**: many UE games ship with GPU crash dumps on, which
-  slow every GPU memory request and change the driver's shader cache keys.
-- Logs every hitch (`glidepath.log`), and saves a report if the GPU crashes.
+## Results (RTX 4090, Ryzen 9 9950X3D)
 
-Nothing in the game's files or code is modified. Glidepath loads as
-`version.dll` (no ASI loader needed) and hooks only Direct3D 12.
+From a cold first boot (shader caches cleared), with only this fix installed:
+
+- While racing: no traversal hitches. In a 30-second stretch the game created about
+  17,500 GPU resources and no frame went over 17 ms.
+- The game still compiles its shaders during startup and menus (about 14,600 on first
+  boot). On a fast CPU that's over before the first race; on slower CPUs some of it may
+  reach the first race.
+
+Tested on one PC so far. Reports from other hardware are welcome - attach `glidepath.log`.
 
 ## Install
 
-1. Copy `version.dll` into the folder with the game's `*-Win64-Shipping.exe`
-   (for example `Game\Binaries\Win64`).
-2. Copy the game's profile from `profiles\` beside it, renamed to `glidepath.ini`.
-   No profile yet? Launch once; `glidepath.ini` is created - set `[UE] ConfigFolder`
-   to the game's folder under `%LOCALAPPDATA%` (the one with `Saved\Config\Windows`).
-3. Launch the game. `glidepath.log` shows what was applied.
+1. Download the latest release.
+2. Copy `version.dll` and `glidepath.ini` into
+   `STAR WARS Galactic Racer\Griffin\Binaries\Win64\`
+   (the folder with `SWGR-Win64-Shipping.exe`).
+3. Play. `glidepath.log` in the same folder shows what was applied.
 
-**Uninstall:** delete `version.dll` and `glidepath.ini`.
+**Uninstall:** delete `version.dll` and `glidepath.ini` from that folder.
 
-Don't use it in games with anti-cheat (Easy Anti-Cheat, BattlEye) or in online
-competitive modes.
+If you used other stutter fixes before, remove them first (another `version.dll`, or
+SCSKiller's `d3d12.dll` with its traversal fix on), so two tools don't do the same job.
+SCSKiller can stay installed in record-only mode.
+
+## How it works
+
+- **GPU memory suballocation** (from Ishimura Patch): the game's small GPU memory
+  requests are carved out of a few large blocks made ahead of time, instead of each
+  one being a slow round trip to Windows and the driver.
+- **Engine settings at every launch**: the game deletes its `Engine.ini` when it exits,
+  so a hand-edited one only lasts one launch. The fix writes its settings into it at
+  every launch, before the engine reads it - so it also works on a first boot.
+  Included: NVIDIA Aftermath crash tracking off (it slows every GPU memory request),
+  smoother level streaming, ray tracing shaders compiled in the background instead of
+  stalling the frame.
+- Logs every hitch to `glidepath.log`, with what caused it, and saves a report if the
+  GPU crashes.
+
+Nothing in the game's files or code is modified. The fix loads as `version.dll` and
+hooks only Direct3D 12. The game has no anti-cheat; still, it's your call whether to
+use mods in online modes.
+
+## Settings
+
+Everything is in `glidepath.ini` and on by default. **F9** switches the memory fix on
+and off while playing (rising chime = on), **F8** marks a stutter in the log.
 
 ## Building
 
 `build.bat` (Visual Studio or Build Tools 2022, "Desktop development with C++").
-Output: `dist\version.dll`.
+Output: `dist\version.dll` (and the same file as `dist\winmm.dll`, for games that don't
+load `version.dll`).
 
 ## Changes from Ishimura Patch
 
 Marked `GLIDEPATH` in the source.
 
-- Loads as `version.dll` (`proxy.cpp`, `version.def`) and passes all of Windows'
-  `version.dll` functions through.
+- Loads as `version.dll` or `winmm.dll` (`proxy.cpp`; export list generated by
+  `tools/gen_proxy.py` from Windows' own DLLs) and passes their functions through.
 - `ue5.cpp`: writes the game's `Engine.ini` at launch from `[UE.SystemSettings]`.
 - Dead Space / Frostbite-only parts left out: engine settings in memory
-  (`frostbite.h`), the texture pool cap, the data read throttle, the
-  development probe. Reflex is left to the game by default.
-- New default `glidepath.ini` (`glidepath.default.ini`) for UE5.
+  (`frostbite.h`), the texture pool cap, the data read throttle, the development
+  probe. Reflex is left to the game.
+- Unreal Engine default settings (`glidepath.default.ini`) and this game's profile
+  (`profiles/StarWarsGalacticRacer.ini`).
 
 ## Credits
 
-- Ishimura Patch by lukeman3000 - the D3D12 suballocation, logging and crash
-  report this is built on: https://github.com/lukeman3000/ishimura-patch
+- Ishimura Patch by lukeman3000 - the D3D12 suballocation, logging and crash report
+  this is built on: https://github.com/lukeman3000/ishimura-patch
 - MinHook by Tsuda Kageyu (`third_party/minhook`, its own license).
-- Engine settings informed by community UE5 stutter research, including the
-  Silent Hill 2 Stuttering Fix by xNestya (behaviour observed from its logs only;
-  no code used).
+- Engine settings informed by community UE5 stutter research, including the Silent
+  Hill 2 Stuttering Fix by xNestya (behaviour observed from its logs only; no code used).
