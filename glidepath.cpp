@@ -63,6 +63,10 @@
 //  and zero-filled upload buffers (pool ZUPLOAD) go to fresh pages too.
 //  0.3.2 (Lies of P, Unreal Engine 4): [UE] ConfigFolder may be relative to
 //  the exe's folder (starts with .), for games that keep Saved beside the game.
+//  0.4.0: stand-in pipelines ([Shaders] Async, AsyncCompute; pso.cpp) - a new
+//  pipeline compiles in the background while its draws/dispatches are skipped,
+//  instead of the game waiting (first-playthrough shader hitches). The last
+//  launch's log is kept as glidepath.last-launch.log.
 //
 //  Logging (glidepath.ini), ordered by detail as in Mouse Fix: 1 = what
 //  was hooked and any errors, then quiet. 2 = also a HITCH line per slow
@@ -109,7 +113,7 @@ static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), log
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.3.2";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.4.0";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -342,6 +346,25 @@ static const char* DEFAULT_INI =
 "; (read at launch) The most pipelines kept (each takes a little memory).\n"
 "MaxHeld = 60000\n"
 "\n"
+"; (read at launch) Stand-in pipelines (EXPERIMENTAL). A new graphics pipeline\n"
+"; the game needs mid-play is compiled in the background instead of the game\n"
+"; waiting for it (the shader hitch); what it draws appears a few frames late\n"
+"; the first time instead. Covers the shaders not recorded yet - a first\n"
+"; playthrough. Loading bursts longer than AsyncMaxQueue are made the normal\n"
+"; way. 1 = on, 0 = off (default)\n"
+"Async = 0\n"
+"; Compute pipelines too (EXPERIMENTAL, needs Async): their dispatches are\n"
+"; skipped until ready, which can show a brief glitch (a flash, a frame of\n"
+"; wrong lighting) instead of a hitch. 1 = on, 0 = off (default)\n"
+"AsyncCompute = 0\n"
+"; Indirect guard for compute stand-ins: while one compiles (and 250 ms after),\n"
+"; draws whose size the GPU works out (ExecuteIndirect) are held back - a\n"
+"; skipped compute pass may be what writes their size. 1 = on (default)\n"
+"AsyncComputeGuard = 1\n"
+"; Threads compiling them (0 = all processors but two, 4-32).\n"
+"AsyncThreads = 0\n"
+"AsyncMaxQueue = 256\n"
+"\n"
 "[Fix]\n"
 "\n"
 "; Most traversal stutter comes from the game asking Windows for hundreds of\n"
@@ -401,7 +424,8 @@ static const char* DEFAULT_INI =
 "\n"
 "[Advanced]\n"
 "\n"
-"; Write a log to glidepath.log (a fresh file every launch).\n"
+"; Write a log to glidepath.log (a fresh file every launch; the one before is\n"
+"; kept as glidepath.last-launch.log).\n"
 ";  0 = off, 1 = what was hooked and any errors,\n"
 ";  2 = (default) also a HITCH line per frame at least HitchMs long and a\n"
 ";      STATS line every 30 seconds, 3 = everything (large; for bug reports)\n"
@@ -769,6 +793,12 @@ static void LogWriteAt(LONGLONG stampTicks, const char* fmt, va_list ap)
         char prev[MAX_PATH];   // the last launch's, if it rolled
         PreviousLogPath(prev, sizeof(prev));
         DeleteFileA(prev);
+        // GLIDEPATH 0.4: the last launch's log is kept as glidepath.last-launch.log, so a
+        // quick relaunch doesn't lose the session that mattered
+        char last[MAX_PATH];
+        strncpy_s(last, sizeof(last), g_files.logPath, _TRUNCATE);
+        if (char* dot = strrchr(last, '.')) _snprintf_s(dot, last + sizeof(last) - dot, _TRUNCATE, ".last-launch.log");
+        MoveFileExA(g_files.logPath, last, MOVEFILE_REPLACE_EXISTING);
         g_log.file = _fsopen(g_files.logPath, "w", _SH_DENYWR);
     }
     if (g_log.file)
@@ -1020,6 +1050,9 @@ void SamplerInit(const char* ini, const char* dir);
 void SamplerOnHitch(LONGLONG frameEnd, LONGLONG frameTicks, double atMs);
 void UeConSetLog(void (*fn)(const char*, ...));   // uecon.cpp (experimental)
 void UeConInit(const char* ini);
+void InputSetLog(void (*fn)(const char*, ...));   // input.cpp: controller recorder/replayer (test automation)
+void InputInit(const char* ini, const char* dir);
+void InputOnFrame(double frameMs, long creates);
 
 // ----------------------------------------------------------------------------
 // Pipelines and command allocators: timed and counted, never changed. A
@@ -2340,6 +2373,18 @@ static bool PatchSlot(void** vt, int idx, void* detour, void** orig)
     VirtualProtect(&vt[idx], sizeof(void*), old, &old);
     return true;
 }
+bool GpPatchSlot(void** vt, int idx, void* detour, void** orig) { return PatchSlot(vt, idx, detour, orig); }   // GLIDEPATH: for pso.cpp
+bool GpHookCode(void* target, void* detour, void** orig)   // GLIDEPATH: for input.cpp
+{
+    MH_STATUS st;
+    {
+        HookLock lock;
+        st = MH_CreateHook(target, detour, orig);
+        if (st == MH_OK) st = MH_EnableHook(target);
+    }
+    if (st != MH_OK) Log("hook at %p failed: %s", target, MH_StatusToString(st));
+    return st == MH_OK;
+}
 
 static void ModuleOf(const void* addr, char* out, size_t outSize, UINT_PTR* base)
 {
@@ -2386,6 +2431,32 @@ struct Stats
 static Stats g_stats;   // touched by the presenting thread only
 
 static void NoteFrame(LONGLONG end, double ms);   // crash info, below
+static volatile LONG g_kmtFrames;   // GLIDEPATH 0.4: 1 = frames are counted at the kernel present calls
+static void OnFrame();
+// GLIDEPATH 0.4: the kernel present calls (win32u) - every DXGI present ends in one of
+// these, below anything that hooks Present itself. Used for frame timing when the
+// Present hook is overwritten or bypassed (Khazan, 2026-11-30).
+typedef LONG (APIENTRY* PFN_KmtOne)(void*);
+static const char* const KMT_PRESENT_FNS[] = { "NtGdiDdDDIPresent", "NtGdiDdDDIPresentMultiPlaneOverlay",
+    "NtGdiDdDDIPresentMultiPlaneOverlay2", "NtGdiDdDDIPresentMultiPlaneOverlay3",
+    "NtDxgkSubmitPresentToHwQueue", "NtDxgkSubmitPresentBltToHwQueue" };   // hardware flip queue (Windows 11)
+static const int KMT_N = 6;
+static PFN_KmtOne o_kmtP[KMT_N];
+static volatile LONG g_kmtCalls[KMT_N];
+static volatile LONG g_kmtKind = -1;   // the call frames are timed at: the first one seen once counting starts
+template <int I> static LONG APIENTRY h_KmtP(void* a)
+{
+    InterlockedIncrement(&g_kmtCalls[I]);
+    if (g_kmtFrames)
+    {
+        LONG k = g_kmtKind;
+        if (k < 0) { InterlockedCompareExchange(&g_kmtKind, I, -1); k = g_kmtKind; }
+        if (k == I) OnFrame();
+    }
+    return o_kmtP[I](a);
+}
+static void* const KMT_DETOURS[KMT_N] = { (void*)h_KmtP<0>, (void*)h_KmtP<1>, (void*)h_KmtP<2>, (void*)h_KmtP<3>, (void*)h_KmtP<4>, (void*)h_KmtP<5> };
+
 static void OnFrame()
 {
     LONGLONG now = Now();
@@ -2404,6 +2475,7 @@ static void OnFrame()
 
     LONG cnt[C_COUNT], creates = 0;
     for (int c = 0; c < C_COUNT; ++c) { cnt[c] = InterlockedExchange(&g_frame.count[c], 0); creates += cnt[c]; }
+    InputOnFrame(Ms(ft), creates);
     LONGLONG ct = InterlockedExchange64(&g_frame.createTicks, 0);
     LONGLONG wt = InterlockedExchange64(&g_frame.waitTicks, 0);
     LONGLONG ot = InterlockedExchange64(&g_frame.otherWaitTicks, 0);
@@ -2596,7 +2668,7 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain* sc, UINT sync, UINT f
 {
     InterlockedIncrement(&g_presentCalls);
     g_lastPresentCaller = _ReturnAddress();
-    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { OnFrame(); NoteDisplay(sc); }
+    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { if (!g_kmtFrames) OnFrame(); NoteDisplay(sc); }
     HRESULT hr = o_Present(sc, sync, flags);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
     if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) LimitFrame();
@@ -2607,7 +2679,7 @@ static HRESULT STDMETHODCALLTYPE h_Present1(IDXGISwapChain1* sc, UINT sync, UINT
 {
     InterlockedIncrement(&g_presentCalls);
     g_lastPresentCaller = _ReturnAddress();
-    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { OnFrame(); NoteDisplay(sc); }
+    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { if (!g_kmtFrames) OnFrame(); NoteDisplay(sc); }
     HRESULT hr = o_Present1(sc, sync, flags, pp);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
     if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) LimitFrame();
@@ -2757,6 +2829,33 @@ static LONG NTAPI h_LdrLoadDll(PWSTR path, PULONG flags, UnicodeString* name, PV
     return o_LdrLoadDll(path, flags, name, handle);
 }
 
+// GLIDEPATH 0.4: Present's code and its first bytes once hooked - something in a game
+// can write the original bytes back (Khazan: frames stopped reaching the hook after
+// the first one, 2026-11-30); the watchdog notices and hooks it again
+static void* g_presentCode[2];
+static BYTE  g_presentBytes[2][16];
+static volatile LONG g_presentRehooks;
+static void PresentHookCheck()
+{
+    for (int i = 0; i < 2; ++i)
+    {
+        BYTE* p = (BYTE*)g_presentCode[i];
+        if (!p || memcmp(p, g_presentBytes[i], 5) == 0) continue;
+        char was[64] = ""; int w = 0;
+        for (int k = 0; k < 8; ++k) w += _snprintf_s(was + w, sizeof(was) - w, _TRUNCATE, "%02X ", p[k]);
+        // not hooked again: something else hooks Present here (an overlay, the game's own
+        // protection) and re-hooking would fight it. Frames are counted at the kernel
+        // present calls instead (win32u, below DXGI) from now on.
+        if (InterlockedIncrement(&g_presentRehooks) == 1)
+        {
+            Log("FRAMES: %s's hook was overwritten by something else in the game (first bytes now %s) - "
+                "frames are timed at the kernel present call from here", i ? "Present1" : "Present", was);
+            InterlockedExchange(&g_kmtFrames, 1);
+        }
+        memcpy(g_presentBytes[i], p, sizeof(g_presentBytes[i]));
+    }
+}
+
 static DWORD WINAPI PresentHookThread(LPVOID param)
 {
     ID3D12Device* dev = (ID3D12Device*)param;
@@ -2811,6 +2910,12 @@ static DWORD WINAPI PresentHookThread(LPVOID param)
             void* target = vt[f.idx];
             MH_STATUS s = MH_CreateHook(target, f.det, f.orig);
             if (s == MH_OK) s = MH_EnableHook(target);
+            if (s == MH_OK)
+            {
+                int k = f.det == (void*)h_Present ? 0 : 1;
+                g_presentCode[k] = target;
+                memcpy(g_presentBytes[k], target, sizeof(g_presentBytes[k]));
+            }
             char mod[MAX_PATH]; UINT_PTR base;
             ModuleOf(target, mod, sizeof(mod), &base);
             Log("setup: %s %s (code at %s+0x%llX%s)", f.name, s == MH_OK ? "hooked" : MH_StatusToString(s),
@@ -3570,6 +3675,17 @@ static DWORD WINAPI QueueStatsThread(LPVOID)
     for (;;)
     {
         Sleep(500);
+        PresentHookCheck();   // GLIDEPATH 0.4: Present's hook overwritten -> kernel frame timing
+        {
+            static bool told = false;
+            LONG k = g_kmtKind;
+            if (!told && g_kmtFrames && k >= 0)
+            {
+                told = true;
+                Log("FRAMES: timing frames at %s (calls so far: Present %ld, MPO %ld, MPO2 %ld, MPO3 %ld, HwQueue %ld, BltHwQueue %ld)",
+                    KMT_PRESENT_FNS[k], g_kmtCalls[0], g_kmtCalls[1], g_kmtCalls[2], g_kmtCalls[3], g_kmtCalls[4], g_kmtCalls[5]);
+            }
+        }
         {   // the Present watchdog: the game keeps submitting work but no frame reaches the hooks
             LONG pc = g_presentCalls, sc = g_submitsAll;
             if (pc != seenPresents)
@@ -3588,6 +3704,7 @@ static DWORD WINAPI QueueStatsThread(LPVOID)
                     "seen in all) - no frame lines from here; the last Present came from %s+0x%llX", pc, m,
                     (unsigned long long)(last ? (UINT_PTR)last - base : 0));
                 warned = true;
+                if (!InterlockedExchange(&g_kmtFrames, 1)) Log("FRAMES: frames are timed at the kernel present call from here");
             }
             seenPresents = pc; seenSubmits = sc;
         }
@@ -5398,6 +5515,28 @@ static DWORD WINAPI InitThread(LPVOID)
     {
         HookExport("gdi32.dll", "D3DKMTWaitForSynchronizationObjectFromCpu", (void*)h_KmtWait,
                    (void**)&o_KmtWait, "residency wait (D3DKMTWaitForSynchronizationObjectFromCpu)");
+        {   // GLIDEPATH 0.4: [Input] Mode = record / replay (needs MinHook, so here)
+            char dir[MAX_PATH];
+            strncpy_s(dir, sizeof(dir), g_files.iniPath, _TRUNCATE);
+            char* slash = strrchr(dir, '\\');
+            if (slash) slash[1] = 0;
+            InputSetLog(Log);
+            InputInit(g_files.iniPath, dir);
+        }
+        // GLIDEPATH 0.4: kernel present calls, the frame timing fallback (quiet unless needed)
+        {
+            HMODULE w = LoadLibraryA("win32u.dll");
+            char got[256] = "";
+            for (int i = 0; i < KMT_N; ++i)
+            {
+                void* t = w ? (void*)GetProcAddress(w, KMT_PRESENT_FNS[i]) : NULL;
+                if (!t) continue;
+                HookLock lock;
+                if (MH_CreateHook(t, KMT_DETOURS[i], (void**)&o_kmtP[i]) == MH_OK && MH_EnableHook(t) == MH_OK)
+                    _snprintf_s(got + strlen(got), sizeof(got) - strlen(got), _TRUNCATE, "%s%s", got[0] ? ", " : "", KMT_PRESENT_FNS[i]);
+            }
+            Log("frame timing fallback: kernel present calls hooked (%s)", got[0] ? got : "none");
+        }
         if (GetModuleHandleA("D3D12Core.dll"))
             Log("note: D3D12Core.dll already loaded at init - the device may predate the hook (fallback armed)");
         // GLIDEPATH: [Advanced] LoadD3D12Early = 0 - don't load d3d12.dll ourselves. A mod

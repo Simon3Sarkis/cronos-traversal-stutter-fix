@@ -1,78 +1,89 @@
-# Lies of P - Shader & Traversal Stutter Fix
+# Senua's Saga: Hellblade II - Traversal & Shader Stutter Fix
 
 **Based on [Ishimura Patch](https://github.com/lukeman3000/ishimura-patch) by lukeman3000.**
 This is a separate fork (its engine is called Glidepath), not Ishimura Patch and not an
 official version of it. See [LICENSE](LICENSE) - Ishimura Patch's license, included
 unchanged as it requires.
 
-Unofficial fan-made fix. Not affiliated with or endorsed by NEOWIZ, Round8 Studio or
-Epic Games.
+Unofficial fan-made fix. Not affiliated with or endorsed by Ninja Theory, Xbox Game
+Studios or Epic Games.
 
-Reduces the stutter in Lies of P (PC, DirectX 12, Unreal Engine 4): the shader compile
-hitches while playing (from the second session on), and the hitches when the game
-creates hundreds of new GPU resources in one frame as it streams in an area.
+Reduces the stutter in Senua's Saga: Hellblade II (PC, DirectX 12, Unreal Engine 5): the
+hitches when the game streams in new areas and creates many GPU resources at once, and
+shader compiles mid-play. DLSS and frame generation keep working - the game stays on
+DirectX 12, Glidepath only hooks it.
 
 ## Results (RTX 4090, Ryzen 9 9950X3D)
 
-Same area, after loading a save:
-
-| | Shader compiles while playing | Hitches they caused |
-|---|---|---|
-| First session (recording) | 113 pipelines compiled by the driver, 2.4 s in total | 45-512 ms each |
-| From the second session | the same 113 handed back at once, 1 ms in total | **none** |
-
-What's left are a few frames while a new area loads (the game making ~1,000 GPU
-resources at once), 70-160 ms each.
+One session (the game's and the driver's shader caches already warm from earlier play):
+after loading, about 4.5 minutes of play with **no frame over 20 ms** (worst 19.6 ms
+against a 9-12 ms average). Every GPU memory request went through the fix's pools (none
+fell back), and the pipelines the game needed mid-play cost it under 0.1 ms each.
 
 Tested on one PC so far. Reports from other hardware are welcome - attach `glidepath.log`.
 
 ## Install
 
 1. Download the latest release.
-2. Copy `winmm.dll` and `glidepath.ini` into `Lies of P\LiesofP\Binaries\Win64\`
-   (the folder with `LOP-Win64-Shipping.exe`).
-3. Play twice: the first session records the game's shaders, the second is the smooth
-   one. `glidepath.log` in the same folder shows what was applied.
+2. Copy `winmm.dll` and `glidepath.ini` into
+   `Senua's Saga Hellblade II\Hellblade2\Binaries\Win64\`
+   (the folder with `Hellblade2-Win64-Shipping.exe`).
+3. Play. `glidepath.log` in the same folder shows what was applied.
 
-Getting past the first loading screens takes about a minute of heavy CPU use: the
-game builds around 20,000 shader pipelines there. That happens behind the loading
-screens, not while playing.
+**Uninstall:** delete `winmm.dll`, `glidepath.ini` and `glidepath_pipelines.bin` from that
+folder. The fix also writes a block of settings into
+`%LOCALAPPDATA%\Hellblade2\Saved\Config\Windows\Engine.ini` at each launch (the game's own
+lines are kept); delete the block between the two Glidepath marker lines to remove it.
 
-**Uninstall:** delete `winmm.dll`, `glidepath.ini` and `glidepath_pipelines.bin` from
-that folder, and `LiesofP\Saved\Config\WindowsNoEditor\Engine.ini` (the fix creates
-it; the game doesn't ship one).
+Remove other stutter tools that hook Direct3D 12 pipelines first (SCSKiller's
+`d3d12.dll`, for example) - two tools doing that at once isn't tested.
 
-Remove other stutter fixes first: SCSKiller installs a `d3d12.dll` in the same folder
-and also holds pipelines - two tools doing that at once isn't tested.
+## Two options
+
+The download has two settings files:
+
+- **`glidepath.ini` - Option B (the default here): stand-in pipelines.** When the game
+  needs a graphics pipeline that hasn't been built on your PC yet, it gets a stand-in at
+  once and the real one compiles in the background; what it draws appears a few frames
+  late the first time, instead of the frame stalling. No shader hitches even on a first
+  playthrough. This is the option tested above.
+- **`Option A\glidepath.ini` - Option A: no stand-ins.** If you see anything wrong on
+  screen (objects missing for more than a moment, flicker), use this one instead: copy it
+  over the other `glidepath.ini`. Shaders are then recorded in the first session and
+  preloaded from the second, with no pop-in.
+
+Both options record every pipeline the game builds (`glidepath_pipelines.bin`, beside the
+DLL; it holds the game's own compiled shaders, so it is made on your PC and never
+shared) and build them all in the background at the next launch.
 
 ## How it works
 
-- **Shader preloading**: every shader pipeline the game builds is recorded in
-  `glidepath_pipelines.bin` (beside the DLL, around 190 MB). At the next launch the
-  recorded ones are built on 4 background threads, and when the game asks for one
-  that already exists it gets it back at once. The file holds the game's own compiled
-  shaders, so it is made on your PC by playing and never shared. Holding the
-  pipelines costs about 1-1.5 GB of RAM.
 - **GPU memory suballocation** (from Ishimura Patch): the game's small GPU memory
-  requests are carved out of a few large blocks made ahead of time, instead of each
-  one being a slow round trip to Windows and the driver. The blocks may take up to
-  40% of the graphics memory Windows gives the game, and none is added once the card
-  is at 90% of its budget.
-- **Engine settings at every launch**: the fix writes a few settings into the game's
-  `Engine.ini` (in `LiesofP\Saved\Config\WindowsNoEditor`, beside the game) before the
-  engine reads it: NVIDIA Aftermath crash tracking off, smoother level and texture
-  streaming. Only settings this game has are written.
+  requests are carved out of a few large blocks made ahead of time, instead of each one
+  being a slow round trip to Windows and the driver. Requests that must start out
+  zero-filled (Hellblade II makes many) get blocks of their own whose pages are handed
+  out once. The blocks may take up to 40% of the graphics memory Windows gives the game,
+  and none is added once the card is at 90% of its budget.
+- **Shader recording and preloading**: every pipeline is recorded and, at the next
+  launch, built on background threads; when the game asks for one that exists it gets
+  it back at once. Holding the pipelines costs about 1-1.5 GB of RAM.
+- **Stand-in pipelines** (Option B): described above. Compute pipelines are never stood
+  in for - skipping compute work can break effects that last.
+- **Engine settings at every launch**: NVIDIA Aftermath crash tracking off, smoother
+  level, texture, Nanite and Lumen streaming, objects drawn only once their shaders are
+  ready. Only settings this game has are written.
 - The game's copy queue runs at high priority, so new areas' uploads finish sooner.
-- Logs every hitch to `glidepath.log`, with what caused it, and saves a report if the
-  GPU crashes.
+- Logs every hitch to `glidepath.log` with what caused it (**F8** marks a stutter),
+  saves a report if the GPU crashes, and keeps the previous launch's log as
+  `glidepath.last-launch.log`.
 
 Nothing in the game's files or code is modified. The fix hooks only Direct3D 12.
 
 ## Settings
 
 Everything is in `glidepath.ini`. **F9** switches the memory fix on and off while
-playing (rising chime = on), **F8** marks a stutter in the log.
-`[Shaders] Preload = 0` turns the shader preloading off (recording carries on).
+playing (rising chime = on). `[Shaders] Async = 0` turns the stand-ins off,
+`Preload = 0` the preloading.
 
 ## Building
 
@@ -85,22 +96,23 @@ Marked `GLIDEPATH` in the source.
 
 - Loads as `winmm.dll` or `version.dll` (`proxy.cpp`; export list generated by
   `tools/gen_proxy.py` from Windows' own DLLs) and passes their functions through.
-- `ue5.cpp`: writes the game's `Engine.ini` at launch from `[UE.SystemSettings]`, as
-  one block that is replaced whole each time; `[UE] ConfigFolder` may be relative to
-  the game's folder (`..\..` here).
-- `pso.cpp`: records the game's pipelines, preloads them at the next launch and hands
-  back pipelines that already exist.
-- Extra memory pools for zero-filled requests and an automatic pool cap (from the
-  RESIDENT EVIL 4 version of this fix).
-- `sampler.cpp`, `uecon.cpp`: a hitch recorder and an experimental console-variable
-  setter, off in this profile.
+- `ue5.cpp`: writes the game's `Engine.ini` at launch from `[UE.SystemSettings]`, as one
+  block that is replaced whole each time.
+- `pso.cpp`: records the game's pipelines, preloads and holds them, and the stand-in
+  pipelines (`[Shaders] Async`).
+- Extra memory pools for upload, readback and zero-filled requests; an automatic pool cap.
+- Frame timing that falls back to the kernel's present calls when something else in a
+  game takes over DXGI's Present.
+- `sampler.cpp` (hitch recorder), `uecon.cpp` (console variables after startup),
+  `input.cpp` (controller recorder for automated test runs): off in this profile.
 - Dead Space / Frostbite-only parts left out: engine settings in memory
-  (`frostbite.h`), the texture pool cap, the data read throttle, the development
-  probe. Reflex is left to the game.
-- This game's profile: `profiles/LiesOfP.ini`.
+  (`frostbite.h`), the texture pool cap, the data read throttle, the development probe.
+  Reflex is left to the game.
+- This game's profiles: `profiles/Hellblade2-OptionB.ini` (shipped as `glidepath.ini`)
+  and `profiles/Hellblade2.ini` (Option A).
 
 ## Credits
 
-- Ishimura Patch by lukeman3000 - the D3D12 suballocation, logging and crash report
-  this is built on: https://github.com/lukeman3000/ishimura-patch
+- Ishimura Patch by lukeman3000 - the D3D12 suballocation, logging and crash report this
+  is built on: https://github.com/lukeman3000/ishimura-patch
 - MinHook by Tsuda Kageyu (`third_party/minhook`, its own license).
