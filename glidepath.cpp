@@ -106,9 +106,6 @@ extern "C" BOOL  GP_PlaySoundA(LPCSTR, HMODULE, DWORD);
 #undef PlaySound
 #define PlaySoundA              GP_PlaySoundA
 void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN);   // ue5.cpp
-void UeApplyUserEngineIni(const char* glideIni, char* summary, size_t summaryN);   // ue5.cpp (0.5)
-bool UeRemoveUserEngineIni();
-static DWORD WINAPI UserIniCleanup(LPVOID) { Sleep(90000); UeRemoveUserEngineIni(); return 0; }
 static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), logged by InitThread
 #pragma comment(lib, "advapi32.lib")   // RegGetValue, for the SYSTEM line
 #pragma comment(lib, "shell32.lib")   // SHGetFolderPath, for the pool test's desktop folder
@@ -1057,11 +1054,6 @@ void InputSetLog(void (*fn)(const char*, ...));   // input.cpp: controller recor
 void InputInit(const char* ini, const char* dir);
 void DisplaySetLog(void (*fn)(const char*, ...));
 void DisplayInit(const char* ini);
-// GLIDEPATH 0.5: spare GPU heaps (heapcache.cpp)
-void HeapCacheSetLog(void (*fn)(const char*, ...));
-void HeapCacheInit(const char* ini);
-HRESULT HeapCacheTake(ID3D12Device* d, const D3D12_HEAP_DESC* hd, REFIID riid, void** pp);
-void HeapCacheStats();
 void InputOnFrame(double frameMs, long creates);
 
 // ----------------------------------------------------------------------------
@@ -1206,14 +1198,6 @@ static bool MemoryInfo(bool local, DXGI_QUERY_VIDEO_MEMORY_INFO& m)
 #ifdef SUB_BUDGET_TEST_MB
     if (local) m.Budget = (UINT64)SUB_BUDGET_TEST_MB << 20;
 #endif
-    return true;
-}
-
-bool GpVramFraction(double* used)   // GLIDEPATH 0.5: for heapcache.cpp
-{
-    DXGI_QUERY_VIDEO_MEMORY_INFO m;
-    if (!MemoryInfo(true, m) || !m.Budget) return false;
-    *used = (double)m.CurrentUsage / (double)m.Budget;
     return true;
 }
 
@@ -2102,8 +2086,7 @@ static HRESULT STDMETHODCALLTYPE h_CCR3(ID3D12Device* d, const D3D12_HEAP_PROPER
 static HRESULT STDMETHODCALLTYPE h_CH(ID3D12Device* d, const D3D12_HEAP_DESC* hd, REFIID riid, void** pp)
 {
     CallScope s;
-    HRESULT hr = HeapCacheTake(d, hd, riid, pp);   // GLIDEPATH 0.5: a spare heap, made ahead of time
-    if (hr != S_OK) hr = o_CH(d, hd, riid, pp);
+    HRESULT hr = o_CH(d, hd, riid, pp);
     Finish(s, K_HEAP, hr, hd ? hd->SizeInBytes : 0, hd ? &hd->Properties : NULL, hd ? hd->Flags : 0, NULL, 0);
     return hr;
 }
@@ -2111,8 +2094,7 @@ static HRESULT STDMETHODCALLTYPE h_CH1(ID3D12Device* d, const D3D12_HEAP_DESC* h
     ID3D12ProtectedResourceSession* ps, REFIID riid, void** pp)
 {
     CallScope s;
-    HRESULT hr = ps ? S_FALSE : HeapCacheTake(d, hd, riid, pp);   // GLIDEPATH 0.5
-    if (hr != S_OK) hr = o_CH1(d, hd, ps, riid, pp);
+    HRESULT hr = o_CH1(d, hd, ps, riid, pp);
     Finish(s, K_HEAP1, hr, hd ? hd->SizeInBytes : 0, hd ? &hd->Properties : NULL, hd ? hd->Flags : 0, NULL, 0);
     return hr;
 }
@@ -2567,7 +2549,6 @@ static void OnFrame()
             g_stats.creates / (double)(g_stats.frames ? g_stats.frames : 1), g_stats.mb, g_stats.createMs, g_stats.waitMs,
             g_stats.psos, g_stats.psoMs, g_stats.psoLongest, g_pso.allocators[D3D12_COMMAND_LIST_TYPE_DIRECT],
             g_pso.allocators[D3D12_COMMAND_LIST_TYPE_COMPUTE], g_pso.allocators[D3D12_COMMAND_LIST_TYPE_COPY], vram);
-        HeapCacheStats();
         if (g_sub.tierOk)
         {
             char sum[256];
@@ -4645,14 +4626,8 @@ static void PatchDevice(ID3D12Device* dev, const char* how)
     Log("setup: hooked %s", okList);
     if (skipList[0]) Log("setup: not hooked (interface not offered) %s", skipList);
     // GLIDEPATH: the pipeline preload starts as soon as the device is there
-    if (UeRemoveUserEngineIni()) Log("UE: settings taken out of UserEngine.ini again (the engine has read them)");   // GLIDEPATH 0.5
     if (o_CPS && o_CRS) PsoDeviceReady(dev, o_CPS, o_CRS);
     else Log("SHADERS: CreatePipelineState or CreateRootSignature not hooked - no recording or preload");
-    {   // GLIDEPATH 0.5: spare heaps
-        typedef HRESULT (STDMETHODCALLTYPE* PFN_CHx)(ID3D12Device*, const D3D12_HEAP_DESC*, REFIID, void**);
-        extern void HeapCacheDevice(ID3D12Device*, PFN_CHx);
-        if (o_CH) HeapCacheDevice(dev, (PFN_CHx)o_CH);
-    }
 
     dev->AddRef();
     HANDLE t = CreateThread(NULL, 0, PresentHookThread, dev, 0, NULL);
@@ -5605,8 +5580,6 @@ static DWORD WINAPI InitThread(LPVOID)
             InputInit(g_files.iniPath, dir);
             DisplaySetLog(Log);          // GLIDEPATH 0.4.1: [Fix] CacheDisplayModes
             DisplayInit(g_files.iniPath);
-            HeapCacheSetLog(Log);        // GLIDEPATH 0.5: [Fix] HeapCache
-            HeapCacheInit(g_files.iniPath);
         }
         // GLIDEPATH 0.4: kernel present calls, the frame timing fallback (quiet unless needed)
         {
@@ -5689,8 +5662,6 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
                     if (fopen_s(&f, ini, "wb") == 0 && f) { fputs(DEFAULT_INI, f); fclose(f); g_files.iniCreated = true; }
                 }
                 UeApplyEngineIni(ini, g_ueSummary, sizeof(g_ueSummary));
-                UeApplyUserEngineIni(ini, g_ueSummary, sizeof(g_ueSummary));   // GLIDEPATH 0.5
-                { HANDLE ct = CreateThread(NULL, 0, UserIniCleanup, NULL, 0, NULL); if (ct) CloseHandle(ct); }
             }
         }
         // vtable detours and resident threads: this module must never unload
