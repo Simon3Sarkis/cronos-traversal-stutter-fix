@@ -1052,6 +1052,8 @@ void UeConSetLog(void (*fn)(const char*, ...));   // uecon.cpp (experimental)
 void UeConInit(const char* ini);
 void InputSetLog(void (*fn)(const char*, ...));   // input.cpp: controller recorder/replayer (test automation)
 void InputInit(const char* ini, const char* dir);
+void DisplaySetLog(void (*fn)(const char*, ...));
+void DisplayInit(const char* ini);
 void InputOnFrame(double frameMs, long creates);
 
 // ----------------------------------------------------------------------------
@@ -5522,6 +5524,8 @@ static DWORD WINAPI InitThread(LPVOID)
             if (slash) slash[1] = 0;
             InputSetLog(Log);
             InputInit(g_files.iniPath, dir);
+            DisplaySetLog(Log);          // GLIDEPATH 0.4.1: [Fix] CacheDisplayModes
+            DisplayInit(g_files.iniPath);
         }
         // GLIDEPATH 0.4: kernel present calls, the frame timing fallback (quiet unless needed)
         {
