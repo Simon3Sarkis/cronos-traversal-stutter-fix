@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <string>
 
 static const char* MARK = "; --- written by Glidepath at each launch (glidepath.ini [UE.SystemSettings]) ---";
 // Since 0.2.1 the block also has an end, so the whole block is replaced at each
@@ -219,4 +220,103 @@ void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN)
     _snprintf_s(summary, summaryN, _TRUNCATE,
                 "UE: %d setting%s written to %s [SystemSettings]%s (%d of the game's own lines kept, %d replaced, %d old Glidepath lines removed)%s",
                 nSet, nSet == 1 ? "" : "s", path, oldN ? "" : " (new file)", kept, replaced, dropped, ro ? ", still read-only" : "");
+}
+
+// ============================================================================
+// GLIDEPATH 0.5: [UE] UserEngineIni = 1 - for games that never read Saved\Config
+// ----------------------------------------------------------------------------
+// Cronos: The New Dawn deletes Saved\Config\Windows\Engine.ini and never opens it;
+// what it does open at startup is the per-user engine file every Unreal game reads,
+// %LOCALAPPDATA%\Unreal Engine\Engine\Config\UserEngine.ini. The settings go there
+// in a marked block for the launch only, and are taken out again as soon as the
+// game has made its graphics device (the engine has read its config by then), at
+// exit, and at the next launch if the game crashed first - so other Unreal games
+// never see them.
+// ============================================================================
+static const char* UE_BEGIN = "; >>> Glidepath (temporary - removed when the game has started) >>>";
+static const char* UE_END   = "; <<< Glidepath <<<";
+static char s_userIni[MAX_PATH];
+
+static bool UserIniPath()
+{
+    char local[MAX_PATH];
+    if (!GetEnvironmentVariableA("LOCALAPPDATA", local, MAX_PATH)) return false;
+    char dir[MAX_PATH];
+    _snprintf_s(dir, sizeof(dir), _TRUNCATE, "%s\\Unreal Engine\\Engine\\Config", local);
+    if (!MakeDirs(dir)) return false;
+    _snprintf_s(s_userIni, sizeof(s_userIni), _TRUNCATE, "%s\\UserEngine.ini", dir);
+    return true;
+}
+
+// Rewrites the file without Glidepath's block; with `block` set, appends it.
+static int RewriteUserIni(const char* block)
+{
+    if (!s_userIni[0] && !UserIniPath()) return -1;
+    char* old = NULL; long oldN = 0;
+    FILE* f = NULL;
+    if (fopen_s(&f, s_userIni, "rb") == 0 && f)
+    {
+        fseek(f, 0, SEEK_END); oldN = ftell(f); fseek(f, 0, SEEK_SET);
+        old = (char*)malloc(oldN + 1);
+        oldN = old ? (long)fread(old, 1, oldN, f) : 0;
+        if (old) old[oldN] = 0;
+        fclose(f);
+    }
+    std::string out;
+    int removed = 0;
+    if (old)
+    {
+        const char* p = old;
+        while (*p)
+        {
+            const char* b = strstr(p, UE_BEGIN);
+            if (!b) { out.append(p); break; }
+            out.append(p, b - p);
+            const char* e = strstr(b, UE_END);
+            ++removed;
+            if (!e) break;
+            p = e + strlen(UE_END);
+            while (*p == '\r' || *p == '\n') ++p;
+        }
+        free(old);
+    }
+    while (!out.empty() && (out.back() == '\r' || out.back() == '\n')) out.pop_back();
+    if (!out.empty()) out += "\r\n";
+    if (block) { if (!out.empty()) out += "\r\n"; out += block; }
+    if (!removed && !block) return 0;
+    char tmp[MAX_PATH];
+    _snprintf_s(tmp, sizeof(tmp), _TRUNCATE, "%s.glidepath-tmp", s_userIni);
+    if (fopen_s(&f, tmp, "wb") || !f) return -1;
+    fwrite(out.data(), 1, out.size(), f);
+    fclose(f);
+    if (!MoveFileExA(tmp, s_userIni, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { DeleteFileA(tmp); return -1; }
+    return removed;
+}
+
+void UeApplyUserEngineIni(const char* glideIni, char* summary, size_t summaryN)
+{
+    if (!GetPrivateProfileIntA("UE", "UserEngineIni", 0, glideIni)) return;
+    static char sec[32768];
+    DWORD len = GetPrivateProfileSectionA("UE.SystemSettings", sec, sizeof(sec), glideIni);
+    std::string block = std::string(UE_BEGIN) + "\r\n[SystemSettings]\r\n";
+    int n = 0;
+    for (char* p = sec; len && *p; p += strlen(p) + 1)
+    {
+        char key[160];
+        if (!KeyOf(p, key, sizeof(key))) continue;
+        block += p; block += "\r\n"; ++n;
+    }
+    block += UE_END; block += "\r\n";
+    int r = RewriteUserIni(n ? block.c_str() : NULL);
+    size_t used = strlen(summary);
+    _snprintf_s(summary + used, summaryN - used, _TRUNCATE, "%sUE: %d setting%s put in %s for this launch (UserEngineIni = 1)%s%s",
+                used ? " | " : "", n, n == 1 ? "" : "s", s_userIni, r < 0 ? " - FAILED" : "",
+                r > 0 ? ", a block left by an earlier launch removed first" : "");
+}
+
+// After the device exists (config read), at exit: take the block out again.
+bool UeRemoveUserEngineIni()
+{
+    if (!s_userIni[0]) return false;
+    return RewriteUserIni(NULL) > 0;
 }
